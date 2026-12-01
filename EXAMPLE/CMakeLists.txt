@@ -303,6 +303,9 @@ set(CLAPLACE3DH2 Laplace3D_H2Test_Driver.cpp)
 add_executable(claplace3d_h2 ${CLAPLACE3DH2})
 target_link_libraries(claplace3d_h2 ${all_link_libs_d})
 bpack_example_gpu_evaluators(claplace3d_h2)
+# the distributed64 API on formats 1, 2, 3 and 5 against the legacy API
+add_executable(cdistributed64_test Distributed64_Test_Driver.cpp)
+target_link_libraries(cdistributed64_test ${all_link_libs_d})
 endif()
 
 if ((CMAKE_CXX_COMPILER_ID STREQUAL "GNU") OR (CMAKE_CXX_COMPILER_ID STREQUAL "PGI") OR (CMAKE_CXX_COMPILER_ID STREQUAL "Intel"))

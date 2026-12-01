@@ -56,15 +56,28 @@ void c_bpack_wrap_h2(F2Cptr* bmat_Cptr, C2Fptr h2_ptr);
 void c_bpack_get_h2(C2Fptr bmat_Cptr, F2Cptr* h2_ptr);
 void c_bpack_get_gpu(C2Fptr bmat_Cptr, F2Cptr* gpu_ptr);
 void c_bpack_set_gpu(C2Fptr bmat_Cptr, C2Fptr gpu_ptr);
+// (the distributed64 state of a format 1, 2, 3 or 5 matrix, C_BPACK_wrapper.cpp)
+void c_bpack_get_dist64(C2Fptr bmat_Cptr, F2Cptr* dist64_ptr);
+void c_bpack_set_dist64(C2Fptr bmat_Cptr, C2Fptr dist64_ptr);
+void c_bpack_dist64_delete(C2Fptr dist64_ptr);
 void c_bpack_construct_init(int* Npo, int* Ndim, double* Locations, int* nns, int* nlevel, int* tree, int* perms, int* Npo_loc, F2Cptr* bmat, F2Cptr* option,F2Cptr* stats,F2Cptr* msh,F2Cptr* ker,F2Cptr* ptree, void (*C_FuncDistmn)(int*, int*, double*,C2Fptr), void (*C_FuncNearFar)(int*, int*, int*,C2Fptr), C2Fptr C_QuantApp);
 
 /*
- * Distributed 64-bit ordering interface (currently implemented for format=7).
+ * Distributed 64-bit ordering interface (formats 1, 2, 3, 5 and 7).
  * Global IDs are one-based int64_t values. input_locations is point-major with
  * Ndim coordinates per local point. When bounds_provided is nonzero,
  * global_bounds contains [min0,max0,...] and has length 2*Ndim.
- * c_bpack_solve/c_bpack_mult continue to accept and return vectors in the
- * caller's input rank distribution; the library redistributes them internally.
+ * c_bpack_solve/c_bpack_mult/c_bpack_inv_mult continue to accept and return
+ * vectors in the caller's input rank distribution; the library redistributes
+ * them internally.
+ *
+ * Formats 1 (HODLR/HODBF, HODLR_use_gpu too), 2 (H matrix), 3 (HSS-BF) and 5
+ * (BLR) need N_global < 2^31 and nogeo 0 or 1.  For now the library gathers
+ * every point onto every rank and clusters them as c_bpack_construct_init
+ * does (global_bounds is not used), so the matrix is the one that API builds
+ * on the points listed in global-id order; the ids are also the indices
+ * c_bpack_extractelement takes.  Callbacks: elem_extract 1 or 2 needs the
+ * block callback.  The init sets option cpp to 1 (the callbacks are C ones).
  */
 typedef void (*c_bpack_func_zmn64)(const int64_t*, const int64_t*, const double*, const double*, const int*, C_DT*, C2Fptr);
 typedef void (*c_bpack_func_zmn_block64)(const int64_t*, const int64_t*, const int64_t*, const int64_t*, const double*, const double*, const int*, C_DT*, const int64_t*, C2Fptr);

@@ -441,9 +441,10 @@ DriverOptions parse_driver_options(int argc, char** argv) {
   if (options.distributed64 != 0 && options.distributed64 != 1) {
     throw std::invalid_argument("distributed64 must be 0 or 1");
   }
-  if (options.distributed64 == 1 && options.format != 7) {
+  if (options.distributed64 == 1 && options.format != 1 && options.format != 2 &&
+      options.format != 3 && options.format != 5 && options.format != 7) {
     throw std::invalid_argument(
-        "the distributed64 API currently supports only format=7");
+        "the distributed64 API supports formats 1, 2, 3, 5 and 7");
   }
 
   derive_nmin_leaf_from_levels(options);

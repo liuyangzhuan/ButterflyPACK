@@ -47,6 +47,12 @@ interface
       type(c_ptr), value :: h2_ptr
    end subroutine c_bpack_h2_delete
 
+   !>**** Frees the distributed64 state of a format 1, 2, 3 or 5 matrix (Bmatrix%dist64)
+   subroutine c_bpack_dist64_delete(dist64_ptr) bind(c, name="c_bpack_dist64_delete")
+      use iso_c_binding
+      type(c_ptr), value :: dist64_ptr
+   end subroutine c_bpack_dist64_delete
+
    !>**** The C++ wrapper applies an H2 matrix (format 7), which BPACK_Inv_Mult
    !> and BPACK_Mult have no case for.  These two catch, so a failure does not
    !> unwind through the Fortran frame that called them.
@@ -2118,6 +2124,29 @@ contains
       bmat%gpu = gpu_ptr
       if (associated(bmat%ho_bf)) bmat%ho_bf%gpu = gpu_ptr
    end subroutine C_BPACK_Set_Gpu
+
+!>**** C interface of reading the distributed64 state of a format 1, 2, 3 or 5 matrix (null if the matrix was made with c_bpack_construct_init)
+   subroutine C_BPACK_Get_Dist64(bmat_Cptr, dist64_ptr) bind(c, name="c_bpack_get_dist64")
+      use iso_c_binding
+      implicit none
+      type(c_ptr), value :: bmat_Cptr
+      type(c_ptr)        :: dist64_ptr
+      type(Bmatrix), pointer :: bmat
+      call c_f_pointer(bmat_Cptr, bmat)
+      dist64_ptr = bmat%dist64
+   end subroutine C_BPACK_Get_Dist64
+
+!>**** C interface of attaching the distributed64 state to a format 1, 2, 3 or 5 matrix (which then owns it, c_bpack_delete)
+   subroutine C_BPACK_Set_Dist64(bmat_Cptr, dist64_ptr) bind(c, name="c_bpack_set_dist64")
+      use iso_c_binding
+      implicit none
+      type(c_ptr), value :: bmat_Cptr
+      type(c_ptr), value :: dist64_ptr
+      type(Bmatrix), pointer :: bmat
+      call c_f_pointer(bmat_Cptr, bmat)
+      call assert(.not. c_associated(bmat%dist64), 'c_bpack_set_dist64: the matrix already has a distributed64 state')
+      bmat%dist64 = dist64_ptr
+   end subroutine C_BPACK_Set_Dist64
 
 
    subroutine C_BPACK_Set_Mesh_H2(N, new2old, idxs, idxe, nproc, rank_idxs, rank_idxe, nmin_leaf, msh_Cptr) bind(c, name="c_bpack_set_mesh_h2")
@@ -6026,6 +6055,10 @@ contains
          deallocate(bmat)
          bmat_Cptr = c_null_ptr
          return
+      end if
+      if (c_associated(bmat%dist64)) then
+         call c_bpack_dist64_delete(bmat%dist64)
+         bmat%dist64 = c_null_ptr
       end if
       call BPACK_delete(bmat)
       deallocate (bmat)

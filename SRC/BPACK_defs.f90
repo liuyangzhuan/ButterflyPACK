@@ -784,6 +784,7 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         integer Maxlevel
         type(c_ptr) :: h2 = c_null_ptr
         type(c_ptr) :: gpu = c_null_ptr !< GPU state (the GPU evaluator of the entries, HODLR device data), owned here
+        type(c_ptr) :: dist64 = c_null_ptr !< a format 1, 2, 3 or 5 matrix made with c_bpack_construct_init_distributed64: its layout, points and 64-bit callbacks (C_BPACK_wrapper.cpp), owned here
         DT, allocatable::xtrue(:,:), b_true(:,:) !< sparse verification vector and exact product retained for solve-error checks
         type(hobf), pointer::ho_bf => null()
         type(Hmat), pointer::h_mat => null()
