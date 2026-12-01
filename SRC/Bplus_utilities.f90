@@ -1350,19 +1350,22 @@ contains
 
       if (associated(bplus%LL)) then
       do ll = 1, size(bplus%LL)
-         if (bplus%LL(ll)%Nbound > 0) then
+         if (BP_nblk(bplus%LL(ll)) > 0) then
             if (associated(bplus%LL(ll)%matrices_block)) then
-            do bb = 1, bplus%LL(ll)%Nbound
+            do bb = 1, BP_nblk(bplus%LL(ll))
                ! write(*,*)ll,bplus%Lplus,bb,bplus%LL(ll)%Nbound,'fff'
                call BF_delete(bplus%LL(ll)%matrices_block(bb), 1)
             end do
             deallocate (bplus%LL(ll)%matrices_block)
             endif
             if (allocated(bplus%LL(ll)%boundary_map)) deallocate (bplus%LL(ll)%boundary_map)
+            if (allocated(bplus%LL(ll)%blk_loc)) deallocate (bplus%LL(ll)%blk_loc)
          end if
       end do
       deallocate (bplus%LL)
       endif
+      if (allocated(bplus%leaf_head)) deallocate (bplus%leaf_head)
+      bplus%leaf_level = -1
 
    end subroutine Bplus_delete
 
@@ -1389,15 +1392,27 @@ contains
       bplus_o%level = bplus_i%level
       bplus_o%col_group = bplus_i%col_group
       bplus_o%row_group = bplus_i%row_group
+      bplus_o%leaf_level = bplus_i%leaf_level
+      if (allocated(bplus_o%leaf_head)) deallocate (bplus_o%leaf_head)
+      if (allocated(bplus_i%leaf_head)) then
+         allocate (bplus_o%leaf_head(size(bplus_i%leaf_head)))
+         bplus_o%leaf_head = bplus_i%leaf_head
+      endif
       bplus_o%pgno = bplus_i%pgno
 
       do ll = 1, LplusMax
          bplus_o%LL(ll)%Nbound = bplus_i%LL(ll)%Nbound
+         bplus_o%LL(ll)%Nbound_loc = bplus_i%LL(ll)%Nbound_loc
+         bplus_o%LL(ll)%groupm_start = bplus_i%LL(ll)%groupm_start
+         if (allocated(bplus_i%LL(ll)%blk_loc)) then
+            allocate (bplus_o%LL(ll)%blk_loc(size(bplus_i%LL(ll)%blk_loc,1),size(bplus_i%LL(ll)%blk_loc,2)))
+            bplus_o%LL(ll)%blk_loc = bplus_i%LL(ll)%blk_loc
+         endif
          bplus_o%LL(ll)%rankmax = bplus_i%LL(ll)%rankmax
 
-         if (bplus_i%LL(ll)%Nbound > 0) then
-            allocate (bplus_o%LL(ll)%matrices_block(bplus_i%LL(ll)%Nbound))
-            do bb = 1, bplus_i%LL(ll)%Nbound
+         if (BP_nblk(bplus_i%LL(ll)) > 0) then
+            allocate (bplus_o%LL(ll)%matrices_block(BP_nblk(bplus_i%LL(ll))))
+            do bb = 1, BP_nblk(bplus_i%LL(ll))
                call BF_copy('N', bplus_i%LL(ll)%matrices_block(bb), bplus_o%LL(ll)%matrices_block(bb), rtemp)
                if (present(memory)) memory = memory + rtemp
             end do
@@ -1434,13 +1449,25 @@ contains
       bplus_o%level = bplus_i%level
       bplus_o%col_group = bplus_i%col_group
       bplus_o%row_group = bplus_i%row_group
+      bplus_o%leaf_level = bplus_i%leaf_level
+      if (allocated(bplus_o%leaf_head)) deallocate (bplus_o%leaf_head)
+      if (allocated(bplus_i%leaf_head)) then
+         allocate (bplus_o%leaf_head(size(bplus_i%leaf_head)))
+         bplus_o%leaf_head = bplus_i%leaf_head
+      endif
 
       do ll = 1, LplusMax
          bplus_o%LL(ll)%Nbound = bplus_i%LL(ll)%Nbound
+         bplus_o%LL(ll)%Nbound_loc = bplus_i%LL(ll)%Nbound_loc
+         bplus_o%LL(ll)%groupm_start = bplus_i%LL(ll)%groupm_start
+         if (allocated(bplus_i%LL(ll)%blk_loc)) then
+            allocate (bplus_o%LL(ll)%blk_loc(size(bplus_i%LL(ll)%blk_loc,1),size(bplus_i%LL(ll)%blk_loc,2)))
+            bplus_o%LL(ll)%blk_loc = bplus_i%LL(ll)%blk_loc
+         endif
          bplus_o%LL(ll)%rankmax = bplus_i%LL(ll)%rankmax
-         if (bplus_i%LL(ll)%Nbound > 0) then
-            allocate (bplus_o%LL(ll)%matrices_block(bplus_i%LL(ll)%Nbound))
-            do bb = 1, bplus_i%LL(ll)%Nbound
+         if (BP_nblk(bplus_i%LL(ll)) > 0) then
+            allocate (bplus_o%LL(ll)%matrices_block(BP_nblk(bplus_i%LL(ll))))
+            do bb = 1, BP_nblk(bplus_i%LL(ll))
                call BF_copy_delete(bplus_i%LL(ll)%matrices_block(bb), bplus_o%LL(ll)%matrices_block(bb), rtemp)
                if (present(memory)) memory = memory + rtemp
             end do
@@ -1529,8 +1556,8 @@ contains
       rank = 0
 
       do ll = 1, LplusMax
-         if (bplus_i%LL(ll)%Nbound > 0) then
-            do bb = 1, bplus_i%LL(ll)%Nbound
+         if (BP_nblk(bplus_i%LL(ll)) > 0) then
+            do bb = 1, BP_nblk(bplus_i%LL(ll))
                call BF_ComputeMemory(bplus_i%LL(ll)%matrices_block(bb), rtemp)
                memory = memory + rtemp
                rank = max(rank,bplus_i%LL(ll)%matrices_block(bb)%rankmax)
@@ -1558,8 +1585,8 @@ contains
       Bplus_checkNAN = .false.
 #else
       do ll = 1, LplusMax
-         if (bplus_i%LL(ll)%Nbound > 0) then
-            do bb = 1, bplus_i%LL(ll)%Nbound
+         if (BP_nblk(bplus_i%LL(ll)) > 0) then
+            do bb = 1, BP_nblk(bplus_i%LL(ll))
                if (BF_checkNAN(bplus_i%LL(ll)%matrices_block(bb))) then
                   Bplus_checkNAN = .true.
                   return
@@ -1756,10 +1783,10 @@ contains
          allocate(Vout_locs(level_s:level_e))
 
          do ll = level_s, level_e
-            allocate(Vin_locs(ll)%vs(bplus%LL(ll)%Nbound))
-            allocate(Vout_locs(ll)%vs(bplus%LL(ll)%Nbound))
+            allocate(Vin_locs(ll)%vs(BP_nblk(bplus%LL(ll))))
+            allocate(Vout_locs(ll)%vs(BP_nblk(bplus%LL(ll))))
             ! The followin loop for input redistrbution should be rewritten in a more efficient way rather than using Redistribute1Dto1D
-            do bb = 1, bplus%LL(ll)%Nbound
+            do bb = 1, BP_nblk(bplus%LL(ll))
                blocks => bplus%LL(ll)%matrices_block(bb)
                if (chara == 'N') then
                   if (blocks%M_loc > 0) then
@@ -1788,7 +1815,7 @@ contains
 
 
          do ll = level_s, level_e
-            do bb = 1, bplus%LL(ll)%Nbound
+            do bb = 1, BP_nblk(bplus%LL(ll))
                blocks => bplus%LL(ll)%matrices_block(bb)
 
                if (blocks%N_loc > 0 .or. blocks%M_loc > 0) then
@@ -1811,7 +1838,7 @@ contains
 
          do ll = level_s, level_e
             ! The followin loop for input redistrbution should be rewritten in a more efficient way rather than using Redistribute1Dto1D
-            do bb = 1, bplus%LL(ll)%Nbound
+            do bb = 1, BP_nblk(bplus%LL(ll))
                blocks => bplus%LL(ll)%matrices_block(bb)
                if (blocks%M_loc > 0) then
                   deallocate (Vin_locs(ll)%vs(bb)%vector)
@@ -10628,6 +10655,11 @@ contains
       integer i, j, ii, jj, ij, pp, tt
       integer ierr, tag, nproc, nproc_i, nproc_o, Nreqr, Nreqs, recvid, sendid, idxs_i, idxe_i, idxs_o, idxe_o
 
+      ! a Bplus that only keeps the blocks owned by this process needs a different way of finding the peers
+      if (BP%LL(1)%Nbound_loc >= 0) then
+         call Bplus_vec_1Dto1D_loc(BP, rowcol, one2all, level_s, level_e, ld1, dat_1, Nrnd, vecs, ptree, nproc)
+         return
+      endif
 
       n1 = MPI_Wtime()
 
@@ -11006,6 +11038,394 @@ contains
       ! time_tmp = time_tmp + n2 - n1
 
    end subroutine Bplus_vec_1Dto1D
+
+
+   !> head and tail (global indices) of a group of a Bplus that only keeps the blocks owned by this process (uses BP%leaf_head)
+   subroutine BP_loc_group_range(BP, group, hd, tl)
+      implicit none
+      type(blockplus)::BP
+      integer group, hd, tl, level, nleaf, idx
+      level = GetTreelevel(group) - 1
+      nleaf = 2**(BP%leaf_level - level)
+      idx = (group - 2**level)*nleaf
+      hd = BP%leaf_head(idx + 1)
+      tl = BP%leaf_head(idx + nleaf + 1) - 1
+   end subroutine BP_loc_group_range
+
+
+   !> index ranges (start, end; the same convention as M_p/N_p plus headm/headn) held by each process of the process group of block (group_m,group_n), along the row (rowcol=1) or column (rowcol=0) dimension. This reproduces ComputeParallelIndices without the block
+   subroutine BP_loc_block_ranges(BP, ptree, group_m, group_n, rowcol, pgno, nproc_o, rng)
+      implicit none
+      type(blockplus)::BP
+      type(proctree)::ptree
+      integer group_m, group_n, rowcol, pgno, nproc_o
+      integer, allocatable:: rng(:, :)
+      integer group_tmp(1), level_p, ii, proc, gg, g0, hd, tl
+
+      group_tmp(1) = group_m
+      pgno = GetMshGroup_Pgno(ptree, 1, group_tmp)
+      nproc_o = ptree%pgrp(pgno)%nproc
+      level_p = ptree%nlevel - GetTreelevel(pgno)
+      if (allocated(rng)) then
+         if (size(rng, 1) < nproc_o) deallocate (rng)
+      endif
+      if (.not. allocated(rng)) allocate (rng(nproc_o, 2))
+      rng(1:nproc_o, 1) = huge(1)
+      rng(1:nproc_o, 2) = -1
+      g0 = group_m
+      if (rowcol == 0) g0 = group_n
+      do ii = 1, 2**level_p
+         proc = ptree%pgrp(pgno*2**level_p + ii - 1)%head - ptree%pgrp(pgno)%head
+         gg = g0*2**level_p + ii - 1
+         call BP_loc_group_range(BP, gg, hd, tl)
+         rng(proc + 1, 1) = min(rng(proc + 1, 1), hd + 1)
+         rng(proc + 1, 2) = max(rng(proc + 1, 2), tl + 1)
+      enddo
+   end subroutine BP_loc_block_ranges
+
+
+   !> list every (block, owning process) pair, over all blocks of the Bplus (owned by this process or not), whose row (rowcol=1) or column (rowcol=0) range on that process overlaps [idxs_me,idxe_me].
+   !> items(:,k) = (ll, row index in boundary_map, column index in boundary_map, process index in the Bplus process group, start of the overlap, size of the overlap, start of the range of the block on that process)
+   subroutine BP_loc_scan(BP, rowcol, level_s, level_e, ptree, idxs_me, idxe_me, nitem, items)
+      implicit none
+      type(blockplus)::BP
+      type(proctree)::ptree
+      integer rowcol, level_s, level_e, idxs_me, idxe_me, nitem
+      integer, allocatable:: items(:, :)
+      integer, allocatable:: rng(:, :)
+      integer ll, bbm, nn, Nboundall, Ninadmissible, group_m, group_n, pgno, nproc_o, jj, hd, tl, pass, cnt, idxs_o, idxe_o
+
+      do pass = 1, 2
+         cnt = 0
+         do ll = level_s, level_e
+            if (ll == 1) then
+               Nboundall = 1
+               Ninadmissible = 1
+            else
+               Nboundall = size(BP%LL(ll)%boundary_map, 1)
+               Ninadmissible = size(BP%LL(ll)%boundary_map, 2)
+            endif
+            do bbm = 1, Nboundall
+               if (ll == 1) then
+                  group_m = BP%row_group
+               else
+                  group_m = bbm + BP%LL(ll)%groupm_start - 1
+               endif
+               if (rowcol == 1) then
+                  call BP_loc_group_range(BP, group_m, hd, tl)
+                  if (hd + 1 > idxe_me .or. tl + 1 < idxs_me) cycle
+               endif
+               do nn = 1, Ninadmissible
+                  if (ll == 1) then
+                     group_n = BP%col_group
+                  else
+                     group_n = BP%LL(ll)%boundary_map(bbm, nn)
+                  endif
+                  if (group_n == -1) cycle
+                  if (rowcol == 0) then
+                     call BP_loc_group_range(BP, group_n, hd, tl)
+                     if (hd + 1 > idxe_me .or. tl + 1 < idxs_me) cycle
+                  endif
+                  call BP_loc_block_ranges(BP, ptree, group_m, group_n, rowcol, pgno, nproc_o, rng)
+                  do jj = 1, nproc_o
+                     idxs_o = rng(jj, 1)
+                     idxe_o = rng(jj, 2)
+                     if (idxs_o <= idxe_me .and. idxe_o >= idxs_me) then
+                        cnt = cnt + 1
+                        if (pass == 2) then
+                           items(1, cnt) = ll
+                           items(2, cnt) = bbm
+                           items(3, cnt) = nn
+                           items(4, cnt) = ptree%pgrp(pgno)%head + jj - ptree%pgrp(BP%LL(1)%matrices_block(1)%pgno)%head
+                           items(5, cnt) = max(idxs_me, idxs_o)
+                           items(6, cnt) = min(idxe_me, idxe_o) - max(idxs_me, idxs_o) + 1
+                           items(7, cnt) = idxs_o
+                        endif
+                     endif
+                  enddo
+               enddo
+            enddo
+         enddo
+         if (pass == 1) then
+            nitem = cnt
+            allocate (items(7, max(1, nitem)))
+         endif
+      enddo
+      if (allocated(rng)) deallocate (rng)
+   end subroutine BP_loc_scan
+
+
+   !> the counterpart of Bplus_vec_1Dto1D for a Bplus that only keeps the blocks owned by this process (BP%LL(ll)%Nbound_loc>=0):
+   !> the blocks of the other processes are found from boundary_map and the process tree instead of from their matrixblock.
+   !> each message item is (ll, row index in boundary_map, column index in boundary_map, offset, size) followed by the data
+   subroutine Bplus_vec_1Dto1D_loc(BP, rowcol, one2all, level_s, level_e, ld1, dat_1, Nrnd, vecs, ptree, nproc)
+
+      implicit none
+      type(blockplus)::BP
+      integer::rowcol ! whether the distribution is along row or column dimension
+      integer::one2all ! whether the redistribution is from BP to the individual BFs or the other way
+      integer:: level_s, level_e
+      integer ld1, Nrnd
+      DT::dat_1(ld1, *)
+      type(vectorsblock_oneL)::vecs(level_s:level_e)
+      type(proctree)::ptree
+      integer ll, bb, bbm, nn, offset_s, offset_r, sizen, head_i, head_o
+      type(matrixblock), pointer::blocks, blocks_1
+      type(commquant1D)::sendquant(nproc), recvquant(nproc)
+      integer::S_req(nproc), R_req(nproc)
+      integer:: statuss(MPI_status_size, nproc), statusr(MPI_status_size, nproc)
+      integer::sendIDactive(nproc), recvIDactive(nproc)
+      integer Nsendactive, Nrecvactive
+      integer rr, cc
+      integer i, ii, jj, pp, tt, kk
+      integer ierr, tag, nproc, nproc_1, Nreqr, Nreqs, recvid, sendid, idxs_i, idxe_i, idxs_o, idxe_o, idxs_me, idxe_me
+      integer nitem
+      integer, allocatable:: items(:, :)
+      integer, parameter:: nhead = 5
+
+      blocks_1 => BP%LL(1)%matrices_block(1)
+      tag = blocks_1%pgno + 1000
+      nproc_1 = ptree%pgrp(blocks_1%pgno)%nproc
+      call assert(nproc_1 == nproc, 'nproc should equal the number of processes of the Bplus')
+
+      do ii = 1, nproc
+         sendquant(ii)%size = 0
+         sendquant(ii)%active = 0
+         recvquant(ii)%size = 0
+         recvquant(ii)%active = 0
+      enddo
+      Nsendactive = 0
+      Nrecvactive = 0
+
+      ! the range of the Bplus-level vector held by this process
+      ii = ptree%myid - ptree%pgrp(blocks_1%pgno)%head + 1
+      if (rowcol == 1) then
+         idxs_me = blocks_1%M_p(ii, 1) + blocks_1%headm
+         idxe_me = blocks_1%M_p(ii, 2) + blocks_1%headm
+      else
+         idxs_me = blocks_1%N_p(ii, 1) + blocks_1%headn
+         idxe_me = blocks_1%N_p(ii, 2) + blocks_1%headn
+      endif
+
+      ! all blocks (of any process) that overlap with my part of the Bplus-level vector
+      call BP_loc_scan(BP, rowcol, level_s, level_e, ptree, idxs_me, idxe_me, nitem, items)
+
+      ! ---- sizes on the Bplus-vector side (from the scan)
+      do kk = 1, nitem
+         pp = items(4, kk)
+         sizen = items(6, kk)
+         if (one2all == 1) then
+            if (sendquant(pp)%active == 0) then
+               sendquant(pp)%active = 1
+               Nsendactive = Nsendactive + 1
+               sendIDactive(Nsendactive) = pp
+            endif
+            sendquant(pp)%size = sendquant(pp)%size + nhead + sizen*Nrnd
+         else
+            if (recvquant(pp)%active == 0) then
+               recvquant(pp)%active = 1
+               Nrecvactive = Nrecvactive + 1
+               recvIDactive(Nrecvactive) = pp
+            endif
+            recvquant(pp)%size = recvquant(pp)%size + nhead + sizen*Nrnd
+         endif
+      enddo
+
+      ! ---- sizes on the block side (from my own blocks)
+      do ll = level_s, level_e
+         do bb = 1, BP_nblk(BP%LL(ll))
+            blocks => BP%LL(ll)%matrices_block(bb)
+            if (IOwnPgrp(ptree, blocks%pgno)) then
+               jj = ptree%myid - ptree%pgrp(blocks%pgno)%head + 1
+               if (rowcol == 1) then
+                  idxs_o = blocks%M_p(jj, 1) + blocks%headm
+                  idxe_o = blocks%M_p(jj, 2) + blocks%headm
+               else
+                  idxs_o = blocks%N_p(jj, 1) + blocks%headn
+                  idxe_o = blocks%N_p(jj, 2) + blocks%headn
+               endif
+               do ii = 1, nproc
+                  if (rowcol == 1) then
+                     idxs_i = blocks_1%M_p(ii, 1) + blocks_1%headm
+                     idxe_i = blocks_1%M_p(ii, 2) + blocks_1%headm
+                  else
+                     idxs_i = blocks_1%N_p(ii, 1) + blocks_1%headn
+                     idxe_i = blocks_1%N_p(ii, 2) + blocks_1%headn
+                  endif
+                  if (idxs_o <= idxe_i .and. idxe_o >= idxs_i) then
+                     pp = ii
+                     sizen = min(idxe_i, idxe_o) - max(idxs_i, idxs_o) + 1
+                     if (one2all == 1) then
+                        if (recvquant(pp)%active == 0) then
+                           recvquant(pp)%active = 1
+                           Nrecvactive = Nrecvactive + 1
+                           recvIDactive(Nrecvactive) = pp
+                        endif
+                        recvquant(pp)%size = recvquant(pp)%size + nhead + sizen*Nrnd
+                     else
+                        if (sendquant(pp)%active == 0) then
+                           sendquant(pp)%active = 1
+                           Nsendactive = Nsendactive + 1
+                           sendIDactive(Nsendactive) = pp
+                        endif
+                        sendquant(pp)%size = sendquant(pp)%size + nhead + sizen*Nrnd
+                     endif
+                  endif
+               enddo
+            endif
+         enddo
+      enddo
+
+      do tt = 1, Nsendactive
+         pp = sendIDactive(tt)
+         allocate (sendquant(pp)%dat(sendquant(pp)%size, 1))
+         sendquant(pp)%size = 0
+      enddo
+      do tt = 1, Nrecvactive
+         pp = recvIDactive(tt)
+         allocate (recvquant(pp)%dat(recvquant(pp)%size, 1))
+      enddo
+
+      ! ---- pack
+      if (one2all == 1) then
+         do kk = 1, nitem
+            pp = items(4, kk)
+            sizen = items(6, kk)
+            offset_s = items(5, kk) - idxs_me
+            offset_r = items(5, kk) - items(7, kk)
+            sendquant(pp)%dat(sendquant(pp)%size + 1, 1) = items(1, kk)
+            sendquant(pp)%dat(sendquant(pp)%size + 2, 1) = items(2, kk)
+            sendquant(pp)%dat(sendquant(pp)%size + 3, 1) = items(3, kk)
+            sendquant(pp)%dat(sendquant(pp)%size + 4, 1) = offset_r
+            sendquant(pp)%dat(sendquant(pp)%size + 5, 1) = sizen
+            sendquant(pp)%size = sendquant(pp)%size + nhead
+            do cc = 1, Nrnd
+               do rr = 1, sizen
+                  sendquant(pp)%dat(sendquant(pp)%size + (cc - 1)*sizen + rr, 1) = dat_1(rr + offset_s, cc)
+               enddo
+            enddo
+            sendquant(pp)%size = sendquant(pp)%size + sizen*Nrnd
+         enddo
+      else
+         do ll = level_s, level_e
+            do bb = 1, BP_nblk(BP%LL(ll))
+               blocks => BP%LL(ll)%matrices_block(bb)
+               if (IOwnPgrp(ptree, blocks%pgno)) then
+                  jj = ptree%myid - ptree%pgrp(blocks%pgno)%head + 1
+                  if (rowcol == 1) then
+                     idxs_i = blocks%M_p(jj, 1) + blocks%headm
+                     idxe_i = blocks%M_p(jj, 2) + blocks%headm
+                  else
+                     idxs_i = blocks%N_p(jj, 1) + blocks%headn
+                     idxe_i = blocks%N_p(jj, 2) + blocks%headn
+                  endif
+                  do ii = 1, nproc
+                     if (rowcol == 1) then
+                        idxs_o = blocks_1%M_p(ii, 1) + blocks_1%headm
+                        idxe_o = blocks_1%M_p(ii, 2) + blocks_1%headm
+                     else
+                        idxs_o = blocks_1%N_p(ii, 1) + blocks_1%headn
+                        idxe_o = blocks_1%N_p(ii, 2) + blocks_1%headn
+                     endif
+                     if (idxs_o <= idxe_i .and. idxe_o >= idxs_i) then
+                        pp = ii
+                        offset_s = max(idxs_i, idxs_o) - idxs_i
+                        offset_r = max(idxs_i, idxs_o) - idxs_o
+                        sizen = min(idxe_i, idxe_o) - max(idxs_i, idxs_o) + 1
+                        sendquant(pp)%dat(sendquant(pp)%size + 1, 1) = ll
+                        sendquant(pp)%dat(sendquant(pp)%size + 2, 1) = bb
+                        sendquant(pp)%dat(sendquant(pp)%size + 3, 1) = 0
+                        sendquant(pp)%dat(sendquant(pp)%size + 4, 1) = offset_r
+                        sendquant(pp)%dat(sendquant(pp)%size + 5, 1) = sizen
+                        sendquant(pp)%size = sendquant(pp)%size + nhead
+                        do cc = 1, Nrnd
+                           do rr = 1, sizen
+                              sendquant(pp)%dat(sendquant(pp)%size + (cc - 1)*sizen + rr, 1) = vecs(ll)%vs(bb)%vector(rr + offset_s, cc)
+                           enddo
+                        enddo
+                        sendquant(pp)%size = sendquant(pp)%size + sizen*Nrnd
+                     endif
+                  enddo
+               endif
+            enddo
+         enddo
+      endif
+      deallocate (items)
+
+      ! ---- communicate
+      Nreqs = 0
+      do tt = 1, Nsendactive
+         pp = sendIDactive(tt)
+         recvid = pp - 1 + ptree%pgrp(blocks_1%pgno)%head
+         if (recvid /= ptree%MyID) then
+            Nreqs = Nreqs + 1
+            call MPI_Isend(sendquant(pp)%dat, sendquant(pp)%size, MPI_DT, pp - 1, tag + 1, ptree%pgrp(blocks_1%pgno)%Comm, S_req(Nreqs), ierr)
+         else
+            call assert(recvquant(pp)%size == sendquant(pp)%size, 'Bplus_vec_1Dto1D_loc: the sizes sent to and expected by myself differ')
+            if (sendquant(pp)%size > 0) recvquant(pp)%dat = sendquant(pp)%dat
+         endif
+      enddo
+
+      Nreqr = 0
+      do tt = 1, Nrecvactive
+         pp = recvIDactive(tt)
+         sendid = pp - 1 + ptree%pgrp(blocks_1%pgno)%head
+         if (sendid /= ptree%MyID) then
+            Nreqr = Nreqr + 1
+            call MPI_Irecv(recvquant(pp)%dat, recvquant(pp)%size, MPI_DT, pp - 1, tag + 1, ptree%pgrp(blocks_1%pgno)%Comm, R_req(Nreqr), ierr)
+         endif
+      enddo
+
+      ! ---- unpack
+      do tt = 1, Nrecvactive
+         if (tt == 1 .and. Nreqr + 1 == Nrecvactive) then
+            pp = ptree%MyID + 1 - ptree%pgrp(blocks_1%pgno)%head
+         else
+            call MPI_waitany(Nreqr, R_req, sendid, statusr(:, 1), ierr)
+            pp = statusr(MPI_SOURCE, 1) + 1
+         endif
+         i = 0
+         do while (i < recvquant(pp)%size)
+            ll = NINT(dble(recvquant(pp)%dat(i + 1, 1)))
+            bbm = NINT(dble(recvquant(pp)%dat(i + 2, 1)))
+            nn = NINT(dble(recvquant(pp)%dat(i + 3, 1)))
+            offset_r = NINT(dble(recvquant(pp)%dat(i + 4, 1)))
+            sizen = NINT(dble(recvquant(pp)%dat(i + 5, 1)))
+            i = i + nhead
+            if (one2all == 1) then
+               bb = BP%LL(ll)%blk_loc(bbm, nn)
+               call assert(bb > 0, 'Bplus_vec_1Dto1D_loc: received data for a block that I do not own')
+               do cc = 1, Nrnd
+                  do rr = 1, sizen
+                     i = i + 1
+                     vecs(ll)%vs(bb)%vector(rr + offset_r, cc) = recvquant(pp)%dat(i, 1)
+                  enddo
+               enddo
+            else
+               do cc = 1, Nrnd
+                  do rr = 1, sizen
+                     i = i + 1
+                     dat_1(rr + offset_r, cc) = dat_1(rr + offset_r, cc) + recvquant(pp)%dat(i, 1)
+                  enddo
+               enddo
+            endif
+         enddo
+      enddo
+
+      if (Nreqs > 0) then
+         call MPI_waitall(Nreqs, S_req, statuss, ierr)
+      endif
+
+      do tt = 1, Nsendactive
+         pp = sendIDactive(tt)
+         if (allocated(sendquant(pp)%dat)) deallocate (sendquant(pp)%dat)
+      enddo
+      do tt = 1, Nrecvactive
+         pp = recvIDactive(tt)
+         if (allocated(recvquant(pp)%dat)) deallocate (recvquant(pp)%dat)
+      enddo
+
+   end subroutine Bplus_vec_1Dto1D_loc
 
 
 

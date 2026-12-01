@@ -613,6 +613,9 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
     !>**** one layer in a Bplus
     type onelplus
         integer Nbound !< # of corrected blocks that are further decomposed into deeper layers
+        integer:: Nbound_loc = -1 !< -1: matrices_block holds all Nbound blocks; >=0: matrices_block only holds the Nbound_loc blocks owned by this process (see BP_nblk)
+        integer:: groupm_start = -1 !< (only set when Nbound_loc>=0) the first row group at the level of this layer, i.e., the group of the first row of boundary_map
+        integer, allocatable::blk_loc(:,:) !< (only allocated when Nbound_loc>=0) same shape as boundary_map: index in matrices_block of each inadmissible pair, or -1 if not owned by this process
         integer rankmax !< maximum butterfly rank on this layer
         type(matrixblock), pointer:: matrices_block(:) => null()
         integer, allocatable::boundary_map(:,:) !< inadmisible subgroups for each subgroup
@@ -645,6 +648,8 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         integer ind_ll, ind_bk !< iterator of level and block number in a blockplus
         real(kind=8):: boundary(2) = 0 !< A analytical seperator defined by one out of three coordinates, boundary(1): direction, boundary(2): value
         type(onelplus), pointer:: LL(:) => null() !
+        integer:: leaf_level = -1 !< (only set when the blocks are kept locally) tree level of leaf_head
+        integer, allocatable:: leaf_head(:) !< (only allocated when the blocks are kept locally) head index of every group at level leaf_level, followed by Nunk+1
     end type blockplus
 
 

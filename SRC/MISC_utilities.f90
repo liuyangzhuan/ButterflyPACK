@@ -6568,6 +6568,14 @@ end subroutine TensorPermute
 
 
 
+! number of blocks stored in matrices_block of one layer of a Bplus: all Nbound blocks, or only the Nbound_loc blocks owned by this process
+   integer function BP_nblk(L)
+      implicit none
+      type(onelplus)::L
+      BP_nblk = L%Nbound
+      if (L%Nbound_loc >= 0) BP_nblk = L%Nbound_loc
+   end function BP_nblk
+
 ! get the level (indexed from 1) of a node in a tree. gno is the node number starting from root (1). Note that the process tree levels are indexed from 1, the basis_group levels are indexed from 0
    integer function GetTreelevel(gno)
       implicit none

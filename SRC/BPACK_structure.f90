@@ -2962,6 +2962,12 @@ end function distance_geo
       character(len=1024)  :: strings
       type(proctree)::ptree
       integer,allocatable::boundary_map(:,:)
+      logical:: keep_local
+      integer:: Ninadmissible_tot_loc, bb_loc, pgno
+
+      ! When the HSS-BF is only used as a fast matvec (no factorization), each process only keeps the blocks it owns (as HSS_MD_structuring does).
+      ! The factorization still needs all blocks on every process.
+      keep_local = (option%precon == NOPRECON)
 
       Maxgrp = 2**(ptree%nlevel) - 1
 
@@ -2997,6 +3003,19 @@ end function distance_geo
       block_f%style = 2
       allocate (hss_bf1%BP%LL(1)%boundary_map(1,1))
       hss_bf1%BP%LL(1)%boundary_map(1,1) = block_f%col_group
+      if (keep_local) then
+         hss_bf1%BP%LL(1)%Nbound_loc = 1
+         hss_bf1%BP%LL(1)%groupm_start = block_f%row_group
+         allocate (hss_bf1%BP%LL(1)%blk_loc(1,1))
+         hss_bf1%BP%LL(1)%blk_loc(1,1) = 1
+         hss_bf1%BP%leaf_level = hss_bf1%Maxlevel
+         allocate (hss_bf1%BP%leaf_head(2**hss_bf1%Maxlevel + 1))
+         do gg = 1, 2**hss_bf1%Maxlevel
+            hss_bf1%BP%leaf_head(gg) = msh%basis_group(2**hss_bf1%Maxlevel + gg - 1)%head
+         enddo
+         hss_bf1%BP%leaf_head(2**hss_bf1%Maxlevel + 1) = msh%basis_group(1)%tail + 1
+         call LogMemory(stats, SIZEOF(hss_bf1%BP%leaf_head)/1024.0d3)
+      endif
       hss_bf1%BP%Lplus = 0
       groupm_ll = block_f%row_group
       level_butterfly_ll = block_f%level_butterfly
@@ -3085,17 +3104,46 @@ end function distance_geo
                enddo
                hss_bf1%BP%LL(ll + 1)%Nbound = Ninadmissible_tot
 
-
-               allocate (hss_bf1%BP%LL(ll + 1)%matrices_block(hss_bf1%BP%LL(ll + 1)%Nbound))
+               ! local index of the blocks owned by this process (all blocks if keep_local is false)
+               Ninadmissible_tot_loc = 0
+               if (keep_local) then
+                  allocate (hss_bf1%BP%LL(ll + 1)%blk_loc(Nboundall,Ninadmissible_max))
+                  call LogMemory(stats, SIZEOF(hss_bf1%BP%LL(ll + 1)%blk_loc)/1024.0d3)
+                  hss_bf1%BP%LL(ll + 1)%blk_loc = -1
+                  hss_bf1%BP%LL(ll + 1)%groupm_start = groupm_start
+                  do bb = 1, Nboundall
+                     group_m_tmp(1) = bb + groupm_start - 1
+                     pgno = GetMshGroup_Pgno(ptree, 1,  group_m_tmp)
+                     if (IOwnPgrp(ptree, pgno)) then
+                        do jj=1,Ninadmissible_max
+                           if (hss_bf1%BP%LL(ll + 1)%boundary_map(bb,jj) /= -1) then
+                              Ninadmissible_tot_loc = Ninadmissible_tot_loc + 1
+                              hss_bf1%BP%LL(ll + 1)%blk_loc(bb,jj) = Ninadmissible_tot_loc
+                           endif
+                        enddo
+                     endif
+                  enddo
+                  hss_bf1%BP%LL(ll + 1)%Nbound_loc = Ninadmissible_tot_loc
+                  call assert(Ninadmissible_tot_loc > 0, 'HSS_structuring: each process should own at least one block per layer')
+                  allocate (hss_bf1%BP%LL(ll + 1)%matrices_block(Ninadmissible_tot_loc))
+               else
+                  allocate (hss_bf1%BP%LL(ll + 1)%matrices_block(hss_bf1%BP%LL(ll + 1)%Nbound))
+               endif
                call LogMemory(stats, SIZEOF(hss_bf1%BP%LL(ll + 1)%matrices_block)/1024.0d3)
                cnt = 0
                do bb = 1, Nboundall
                   do jj=1,Ninadmissible_max
                      if (hss_bf1%BP%LL(ll + 1)%boundary_map(bb,jj) /= -1) then
-                        cnt = cnt + 1
+                        if (keep_local) then
+                           bb_loc = hss_bf1%BP%LL(ll + 1)%blk_loc(bb,jj)
+                           if (bb_loc == -1) cycle
+                        else
+                           cnt = cnt + 1
+                           bb_loc = cnt
+                        endif
                         group_m = bb + groupm_start - 1
                         group_n = hss_bf1%BP%LL(ll + 1)%boundary_map(bb,jj)
-                        blocks => hss_bf1%BP%LL(ll + 1)%matrices_block(cnt)
+                        blocks => hss_bf1%BP%LL(ll + 1)%matrices_block(bb_loc)
                         blocks%row_group = group_m
                         blocks%col_group = group_n
                         blocks%level = GetTreelevel(group_m) - 1
@@ -3118,7 +3166,6 @@ end function distance_geo
                               stop
                            endif
                         endif
-                        call LogMemory(stats, SIZEOF(blocks)/1024.0d3)
                      end if
                   enddo
                end do
@@ -3140,7 +3187,7 @@ end function distance_geo
 
 
 
-      call Bplus_copy(hss_bf1%BP, hss_bf1%BP_inverse)
+      if (.not. keep_local) call Bplus_copy(hss_bf1%BP, hss_bf1%BP_inverse) ! HSS_factorization makes this copy again; without a factorization it is not needed
       call LogMemory(stats, SIZEOF(hss_bf1%BP)/1024.0d3 + SIZEOF(hss_bf1%BP_inverse)/1024.0d3)
 
 

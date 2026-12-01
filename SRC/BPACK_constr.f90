@@ -5292,7 +5292,7 @@ contains
          bplus%LL(ll)%rankmax = 0
          statflag = 0
          if (ll == 1 .or. option%bp_cnt_lr == 1) statflag = 1  !!! only record the rank of the top-layer butterfly in a bplus
-         do bb = 1, bplus%LL(ll)%Nbound
+         do bb = 1, BP_nblk(bplus%LL(ll))
             if (IOwnPgrp(ptree, bplus%LL(ll)%matrices_block(bb)%pgno)) then
                if (bplus%LL(ll)%matrices_block(bb)%style == 1) then
                   call Full_construction(bplus%LL(ll)%matrices_block(bb), msh, ker, stats, option, ptree, rtemp)
@@ -5305,6 +5305,7 @@ contains
                   bplus%LL(ll)%matrices_block(bb)%level_half = BF_Switchlevel(bplus%LL(ll)%matrices_block(bb)%level_butterfly, option%pat_comp)
                   levelm = bplus%LL(ll)%matrices_block(bb)%level_half
                   groupm_start = bplus%LL(ll)%matrices_block(1)%row_group*2**levelm
+                  if (bplus%LL(ll)%Nbound_loc >= 0) groupm_start = bplus%LL(ll)%groupm_start*2**levelm ! matrices_block(1) is not the first block of the layer when only local blocks are kept
                   Nboundall = 0
                   Ninadmissible = 0
                   if (allocated(bplus%LL(ll + 1)%boundary_map)) then
@@ -6721,7 +6722,7 @@ contains
                case (HMAT,BLR)
                   call Hmat_MapIntersec2Block_Loc(blocks_o, option, stats, msh, ptree, inters, nn, ptrr, ptrc, lstblk)
                case (HSS)
-                  call BP_MapIntersec2Block(BP_o, option, stats, msh, ptree, inters, nn, ptrr, ptrc, lstblk, 1, BP_o%LL(1)%Nbound)
+                  call BP_MapIntersec2Block(BP_o, option, stats, msh, ptree, inters, nn, ptrr, ptrc, lstblk, 1, BP_nblk(BP_o%LL(1)))
                end select
 
             end select
@@ -7038,7 +7039,7 @@ contains
                   num_blocks = 2**msh%Dist_level
                   call Hmat_MapIntersec2Block(bmat%h_mat, option, stats, msh, ptree, inters, nn, ptrr, ptrc, lstblk, num_blocks)
                case (HSS)
-                  call BP_MapIntersec2Block(bmat%hss_bf%BP, option, stats, msh, ptree, inters, nn, ptrr, ptrc, lstblk, 1, bmat%hss_bf%BP%LL(1)%Nbound)
+                  call BP_MapIntersec2Block(bmat%hss_bf%BP, option, stats, msh, ptree, inters, nn, ptrr, ptrc, lstblk, 1, BP_nblk(bmat%hss_bf%BP%LL(1)))
                end select
             end select
          end select
@@ -8684,14 +8685,14 @@ contains
          clstc(bb)%idx = nth
       enddo
 
-      allocate (rowblocks(BP%LL(ll)%Nbound))
-      allocate (order_r(BP%LL(ll)%Nbound))
-      allocate (colblocks(BP%LL(ll)%Nbound))
-      allocate (order_c(BP%LL(ll)%Nbound))
+      allocate (rowblocks(BP_nblk(BP%LL(ll))))
+      allocate (order_r(BP_nblk(BP%LL(ll))))
+      allocate (colblocks(BP_nblk(BP%LL(ll))))
+      allocate (order_c(BP_nblk(BP%LL(ll))))
       ! row0 = 0
       ! col0 = 0
       ! sort = 0
-      do bb = 1, BP%LL(ll)%Nbound
+      do bb = 1, BP_nblk(BP%LL(ll))
          rowblocks(bb) = BP%LL(ll)%matrices_block(bb)%row_group
          colblocks(bb) = BP%LL(ll)%matrices_block(bb)%col_group
          ! if (rowblocks(bb) < row0 .or. colblocks(bb) < col0) then
@@ -8701,8 +8702,8 @@ contains
          ! row0 = rowblocks(bb)
          ! col0 = colblocks(bb)
       enddo
-      call quick_sort_int(rowblocks,order_r,BP%LL(ll)%Nbound)
-      call quick_sort_int(colblocks,order_c,BP%LL(ll)%Nbound)
+      call quick_sort_int(rowblocks,order_r,BP_nblk(BP%LL(ll)))
+      call quick_sort_int(colblocks,order_c,BP_nblk(BP%LL(ll)))
 
       ! call assert(sort == 0, 'the rowblocks and colblocks need sorting first')
 
@@ -8721,7 +8722,7 @@ contains
                   exit
                endif
             enddo
-            do cc=bb+1,BP%LL(ll)%Nbound
+            do cc=bb+1,BP_nblk(BP%LL(ll))
                if(rowblocks(cc)==row0)then
                   clstr(order_r(cc))%num_nods = clstr(order_r(cc))%num_nods + 1
                   clstr(order_r(cc))%dat(clstr(order_r(cc))%num_nods) = lstr%dat(ii)
@@ -8744,7 +8745,7 @@ contains
                   exit
                endif
             enddo
-            do cc=bb+1,BP%LL(ll)%Nbound
+            do cc=bb+1,BP_nblk(BP%LL(ll))
                if(colblocks(cc)==col0)then
                   clstc(order_c(cc))%num_nods = clstc(order_c(cc))%num_nods + 1
                   clstc(order_c(cc))%dat(clstc(order_c(cc))%num_nods) = lstc%dat(ii)
@@ -8778,8 +8779,8 @@ contains
       deallocate (order_c)
 
       if (ll < BP%Lplus) then
-         if (BP%LL(ll + 1)%Nbound > 0) then
-            call BP_MapIntersec2Block(BP, option, stats, msh, ptree, inters, nth, lstr, lstc, lstblk, ll + 1, BP%LL(ll + 1)%Nbound)
+         if (BP_nblk(BP%LL(ll + 1)) > 0) then
+            call BP_MapIntersec2Block(BP, option, stats, msh, ptree, inters, nth, lstr, lstc, lstblk, ll + 1, BP_nblk(BP%LL(ll + 1)))
          endif
       endif
 
