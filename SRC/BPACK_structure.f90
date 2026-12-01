@@ -486,6 +486,127 @@ end function distance_geo
    end subroutine Hmat_construct_local_tree
 
 
+   !> The depth of the cluster tree of Nunk points (Cluster_partition's): halve until a leaf holds at most
+   !> Nmin_leaf points; at least nlevel_pre levels (a tree from the caller) and the process tree's (each
+   !> process at least two leaves); one more when B+ trees need an even count
+   integer function BPACK_Tree_Maxlevel(Nunk, nlevel_pre, option, ptree)
+      implicit none
+      integer Nunk, nlevel_pre
+      type(Hoption)::option
+      type(proctree)::ptree
+      integer level, i, Maxlevel
+
+      level = 0; i = 1
+      do while (int(Nunk/i) > option%Nmin_leaf)
+         level = level + 1
+         i = 2**level
+      enddo
+      Maxlevel = level
+      if (Maxlevel < nlevel_pre) Maxlevel = nlevel_pre
+
+      !!!!! make refinement to make sure Maxlevel>=ptree%nlevel, i.e., one processor handles at least two leaf boxes. This refinement can have performance penalties
+      if (Maxlevel < ptree%nlevel) then
+         if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) 'warning: too many processes for paralleling leaf boxes, keep refining the tree ...'
+         Maxlevel = ptree%nlevel
+      endif
+
+      ! the following is needed when bplus is used as bplus only support even number of levels for now.
+      if (Maxlevel == ptree%nlevel .and. option%lnoBP < Maxlevel) then
+         Maxlevel = ptree%nlevel + 1
+      endif
+      BPACK_Tree_Maxlevel = Maxlevel
+   end function BPACK_Tree_Maxlevel
+
+   !> The format's matrix of a tree of Maxlevel levels
+   subroutine BPACK_Allocate_Format(bmat, option, Maxlevel)
+      implicit none
+      type(Bmatrix)::bmat
+      type(Hoption)::option
+      integer Maxlevel
+
+      select case (option%format)
+      case (HODLR)
+         allocate (bmat%ho_bf)
+         bmat%ho_bf%Maxlevel = Maxlevel
+      case (HMAT,BLR)
+         allocate (bmat%h_mat)
+         bmat%h_mat%Maxlevel = Maxlevel
+      case (HSS)
+         allocate (bmat%hss_bf)
+         bmat%hss_bf%Maxlevel = Maxlevel
+      end select
+      bmat%Maxlevel=Maxlevel
+   end subroutine BPACK_Allocate_Format
+
+   !> The group ranges of a tree of Nunk points and Maxlevel levels, as Cluster_partition sets them (group 1
+   !> is 1..Nunk, a group's first child its first int((head+tail)/2)-head+1 indices): they do not depend on
+   !> the points.  Refuses an empty group, as Cluster_partition does.
+   subroutine BPACK_Tree_Group_Ranges(Nunk, Maxlevel, heads, tails)
+      implicit none
+      integer Nunk, Maxlevel
+      integer heads(2**(Maxlevel + 1) - 1), tails(2**(Maxlevel + 1) - 1)
+      integer level, group
+
+      heads(1) = 1
+      tails(1) = Nunk
+      do level = 0, Maxlevel - 1
+         do group = 2**level, 2**(level + 1) - 1
+            call BPACK_require(tails(group) /= heads(group), 'detected zero-sized group, try larger leafsizes or smaller MPI counts')
+            heads(2*group) = heads(group)
+            tails(2*group) = int((heads(group) + tails(group))/2)
+            heads(2*group + 1) = tails(2*group) + 1
+            tails(2*group + 1) = tails(group)
+         enddo
+      enddo
+   end subroutine BPACK_Tree_Group_Ranges
+
+   !> Every process's range of the tree order (msh%idxs, msh%idxe as the format's structuring sets them:
+   !> HODLR_structuring and HSS_structuring through ComputeParallelIndices of the root block, Hmat_structuring
+   !> by the leaves' process groups), for a tree of Nunk points and Maxlevel levels.  A process without
+   !> indices gets Hmat_structuring's empty range (idxs > idxe).  ranges(1:2, p+1): process p's idxs, idxe.
+   subroutine BPACK_Tree_Ranges(Nunk, Maxlevel, option, ptree, ranges)
+      implicit none
+      integer Nunk, Maxlevel
+      type(Hoption)::option
+      type(proctree)::ptree
+      integer ranges(2, ptree%nproc)
+      integer, allocatable :: heads(:), tails(:)
+      integer level_p, ii, gg, proc, group, group_tmp(1)
+
+      allocate (heads(2**(Maxlevel + 1) - 1), tails(2**(Maxlevel + 1) - 1))
+      call BPACK_Tree_Group_Ranges(Nunk, Maxlevel, heads, tails)
+      ranges(1, :) = 1000000000
+      ranges(2, :) = -1000000000
+      select case (option%format)
+      case (HODLR, HSS)
+         level_p = ptree%nlevel - 1
+         call BPACK_require(Maxlevel >= level_p, 'too many process sharing this group')
+         do ii = 1, 2**level_p
+            gg = 2**level_p + ii - 1
+            proc = ptree%pgrp(2**level_p + ii - 1)%head - ptree%pgrp(1)%head
+            ranges(1, proc + 1) = min(ranges(1, proc + 1), heads(gg))
+            ranges(2, proc + 1) = max(ranges(2, proc + 1), tails(gg))
+         enddo
+         ! (ComputeParallelIndices' range of a process without groups: N + 1 .. -N - 1)
+         do proc = 1, ptree%nproc
+            if (ranges(1, proc) == 1000000000) then
+               ranges(1, proc) = Nunk + 1
+               ranges(2, proc) = -Nunk - 1
+            endif
+         enddo
+      case (HMAT, BLR)
+         do group = 2**Maxlevel, 2**(Maxlevel + 1) - 1
+            group_tmp(1) = group
+            proc = ptree%pgrp(GetMshGroup_Pgno(ptree, 1, group_tmp))%head
+            ranges(1, proc + 1) = min(ranges(1, proc + 1), heads(group))
+            ranges(2, proc + 1) = max(ranges(2, proc + 1), tails(group))
+         enddo
+      case default
+         call BPACK_require(.false., 'BPACK_Tree_Ranges: formats 1, 2, 3 and 5 only')
+      end select
+      deallocate (heads, tails)
+   end subroutine BPACK_Tree_Ranges
+
    subroutine Cluster_partition(bmat, option, msh, ker, stats, ptree)
 
 
@@ -532,43 +653,8 @@ end function distance_geo
       if (allocated(msh%pretree)) then
          nlevel_pre = ceiling_safe(log(dble(size(msh%pretree, 1)))/log(2d0))
       endif
-      level = 0; i = 1
-      do while (int(msh%Nunk/i) > option%Nmin_leaf)
-         level = level + 1
-         i = 2**level
-      enddo
-      Maxlevel = level
-      if (Maxlevel < nlevel_pre) Maxlevel = nlevel_pre
-
-      !!!!! make refinement to make sure Maxlevel>=ptree%nlevel, i.e., one processor handles at least two leaf boxes. This refinement can have performance penalties
-
-      ! if(Maxlevel<ptree%nlevel-1)then
-      ! if(ptree%MyID==Main_ID .and. option%verbosity>=0)write(*,*)'too many processes for paralleling leaf boxes, keep refining the tree ...'
-      ! Maxlevel = ptree%nlevel-1
-      ! endif
-
-      if (Maxlevel < ptree%nlevel) then
-         if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) 'warning: too many processes for paralleling leaf boxes, keep refining the tree ...'
-         Maxlevel = ptree%nlevel
-      endif
-
-      ! the following is needed when bplus is used as bplus only support even number of levels for now.
-      if (Maxlevel == ptree%nlevel .and. option%lnoBP < Maxlevel) then
-         Maxlevel = ptree%nlevel + 1
-      endif
-
-      select case (option%format)
-      case (HODLR)
-         allocate (bmat%ho_bf)
-         bmat%ho_bf%Maxlevel = Maxlevel
-      case (HMAT,BLR)
-         allocate (bmat%h_mat)
-         bmat%h_mat%Maxlevel = Maxlevel
-      case (HSS)
-         allocate (bmat%hss_bf)
-         bmat%hss_bf%Maxlevel = Maxlevel
-      end select
-      bmat%Maxlevel=Maxlevel
+      Maxlevel = BPACK_Tree_Maxlevel(msh%Nunk, nlevel_pre, option, ptree)
+      call BPACK_Allocate_Format(bmat, option, Maxlevel)
 
       !>************** check whether the sorting option is valid
       if (Maxlevel > nlevel_pre) then

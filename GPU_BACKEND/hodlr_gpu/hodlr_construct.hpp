@@ -109,7 +109,18 @@ public:
         }
         n_points_ = n;
     }
-    bool has_points() const { return ids_ != nullptr; }
+    // ... or only their count, for a construction whose entries all come from
+    // the host (a distributed64 matrix keeps no table of its points: a GPU
+    // evaluator, which reads the table, is refused on it)
+    void set_point_count(int64_t n) {
+        Context::instance().activate();
+        release_points();
+        dim_ = 0;
+        n_points_ = n;
+        count_only_ = true;
+    }
+    bool has_points() const { return ids_ != nullptr || count_only_; }
+    bool has_point_table() const { return ids_ != nullptr; }
 
     // A low-rank term U V^T (n x n, rows and columns in tree order) added to every entry the construction
     // takes from the host (host_fill), for the matrices whose entries are such a sum (c_bpack_set_entry_addend):
@@ -1982,7 +1993,7 @@ private:
     }
 
     void check_point_range(int64_t first, int count) const {
-        if (ids_ == nullptr) throw std::logic_error("HODLR GPU construction: no points (c_bpack_hodlr_gpu_set_points)");
+        if (!has_points()) throw std::logic_error("HODLR GPU construction: no points (c_bpack_hodlr_gpu_set_points)");
         if (first < 0 || first + count > n_points_ || n_points_ > std::numeric_limits<int>::max()) {
             throw std::out_of_range("HODLR GPU construction: point range outside the point table");
         }
@@ -2094,7 +2105,11 @@ private:
     }
 
     void release_points() {
-        if (ids_ == nullptr) return;
+        count_only_ = false;
+        if (ids_ == nullptr) {
+            n_points_ = 0;
+            return;
+        }
         Context::instance().activate();
         DeviceHeap& heap = DeviceHeap::instance();
         heap.free(xyz_);
@@ -2108,6 +2123,7 @@ private:
     int64_t* ids_ = nullptr;
     int64_t n_points_ = 0;
     int dim_ = 0;
+    bool count_only_ = false;  // (set_point_count)
     const fmm::gpu::Evaluator* evaluator_ = nullptr;  // the application's (GpuState::evaluator)
     HostEntryFn host_fn_ = nullptr;                   // or the entries through the host (begin())
     void* host_ctx_ = nullptr;

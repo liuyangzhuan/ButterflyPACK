@@ -273,6 +273,12 @@ module BPACK_GPU
          integer(c_int64_t) :: ids(*)
       end subroutine c_bpack_hodlr_gpu_set_points
 
+      subroutine c_bpack_hodlr_gpu_set_point_count(gpu, n) bind(c, name="c_bpack_hodlr_gpu_set_point_count")
+         import :: c_ptr, c_int64_t
+         type(c_ptr), value :: gpu
+         integer(c_int64_t) :: n
+      end subroutine c_bpack_hodlr_gpu_set_point_count
+
       subroutine c_bpack_hodlr_gpu_set_addend(gpu, n, nu, nv, r, u, v, umap, vmap) bind(c, name="c_bpack_hodlr_gpu_set_addend")
          import :: c_ptr, c_int64_t, c_int
          type(c_ptr), value :: gpu, u, v, umap, vmap
@@ -1515,6 +1521,11 @@ contains
       integer i
 
       if (option%HODLR_use_gpu <= 0 .or. option%format /= HODLR .or. .not. c_associated(bmat%gpu)) return
+      if (msh%distributed64) then  ! (no table of the points: the entries from the host)
+         n = msh%Nunk
+         call c_bpack_hodlr_gpu_set_point_count(bmat%gpu, n)
+         return
+      endif
       if (.not. allocated(msh%new2old)) return
       dim = 0
       if (allocated(msh%xyz)) then

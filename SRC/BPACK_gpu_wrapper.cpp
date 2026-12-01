@@ -688,6 +688,11 @@ void c_bpack_hodlr_gpu_construct_ready(void* gpu, int* ready) {
   try {
     State* st = state_of(gpu, "c_bpack_hodlr_gpu_construct_ready");
     if (st->evaluator && st->construct && st->construct->has_points()) {
+      if (!st->construct->has_point_table()) {
+        gpu_fail("c_bpack_hodlr_gpu_construct_ready",
+                 "a GPU evaluator reads the table of the points, which a distributed64 matrix does not keep: "
+                 "construct it with the entries from the host (no GPU evaluator)");
+      }
       if (st->evaluator->scalar_bytes() != static_cast<int>(sizeof(Scalar))) {
         gpu_fail("c_bpack_hodlr_gpu_construct_ready", "the GPU evaluator's value type does not match the matrix");
       }
@@ -723,6 +728,21 @@ void c_bpack_hodlr_gpu_set_points(void* gpu, const int64_t* n, const int* dim, c
   (void)dim;
   (void)xyz;
   (void)ids;
+#endif
+}
+
+// Only the number of points (tree order), for a construction whose entries
+// all come from the host: a distributed64 matrix (no table of its points)
+void c_bpack_hodlr_gpu_set_point_count(void* gpu, const int64_t* n) {
+#ifdef BPACK_GPU_ENABLED
+  try {
+    construct_of(gpu, "c_bpack_hodlr_gpu_set_point_count").set_point_count(*n);
+  } catch (const std::exception& e) {
+    gpu_fail("c_bpack_hodlr_gpu_set_point_count", e.what());
+  }
+#else
+  (void)gpu;
+  (void)n;
 #endif
 }
 

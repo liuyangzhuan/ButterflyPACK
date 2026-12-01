@@ -942,7 +942,8 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
     !>**** quantities related to geometries, meshes, unknowns and points
     type mesh
         integer Nunk !< size of the matrix
-        logical :: distributed64 = .false. !< uses the distributed 64-bit ordering interface
+        logical :: distributed64 = .false. !< uses the distributed 64-bit ordering interface: no xyz, new2old
+                                           !< or old2new; the entry callbacks take tree indices (1-based)
         integer(c_int64_t) :: Nunk64 = 0
         integer(c_int64_t) :: Ninput_loc64 = 0
         integer(c_int64_t) :: Ninternal_loc64 = 0

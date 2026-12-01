@@ -22,11 +22,17 @@
 //    vectors, by id (identical when the construction draws no random
 //    numbers; the seed is the clock's, so otherwise to the tolerance).
 //
-// Its own flags (the rest go to c_bpack_set_option_from_command_line):
+// Its own flags (the rest go to c_bpack_set_option_from_command_line, whose
+// --tol_comp also sets tol_rand and tol_Rdetect; the defaults here: tol_comp
+// and tol_rand 1e-6, tol_Rdetect 1e-7, elem_extract 2):
 //   --points <N> (default 20000)  --kernel_length <l> (0.2)
 //   --kernel_nugget <s> (1.0)     --rhs <count> (2)
-// Exit code 1 when an exact check fails or the product is off by more than
-// 100 x tol_comp.
+//   --api both|dist|legacy (both): one API alone keeps no copy of every point
+//     in the driver (dist), builds, multiplies, factors and solves, and prints
+//     the peak resident memory per rank (a weak-scaling memory check)
+// Exit code 1 when an exact check fails, the product is off by more than
+// 100 x tol_comp, or the distributed64 solve's |x - v| / |v| exceeds 10x the
+// legacy one's (+ 1e-12).
 
 #include <algorithm>
 #include <cmath>
@@ -41,6 +47,7 @@
 #include <vector>
 
 #include <mpi.h>
+#include <sys/resource.h>
 
 #include "dBPACK_wrapper.h"
 
@@ -71,6 +78,11 @@ struct Problem {
     return std::exp(-r2 / (2.0 * length * length)) + (i == j ? nugget : 0.0);
   }
   const double* stored(int64_t id) const { return all.data() + 3 * (id - 1); }
+  // (from the table when there is one, else from the hash)
+  void coordinates(int64_t id, double* x) const {
+    if (!all.empty()) std::copy_n(stored(id), 3, x);
+    else point(id, x);
+  }
 };
 
 // the rank that holds point `id` in the distributed64 input
@@ -164,6 +176,11 @@ void make_handles(Handles& h, int argc, char** argv) {
   d_c_bpack_set_I_option(&h.option, "nogeo", 0);
   d_c_bpack_set_I_option(&h.option, "ErrSol", 0);
   d_c_bpack_set_D_option(&h.option, "tol_comp", 1e-6);
+  // (the factorization's tolerances with it, as --tol_comp sets them)
+  d_c_bpack_set_D_option(&h.option, "tol_rand", 1e-6);
+  d_c_bpack_set_D_option(&h.option, "tol_Rdetect", 1e-7);
+  // (the distributed64 API takes its entries by blocks)
+  d_c_bpack_set_I_option(&h.option, "elem_extract", 2);
   d_c_bpack_set_option_from_command_line(argc, argv, h.option);
   // formats 2 and 5 (H matrix, BLR) multiply with Local_blocks_copy, which
   // the construction fills only when ErrSol is 1 or precon > 1 (BPACK_constr's
@@ -226,6 +243,129 @@ void compare_by_id(const std::vector<int64_t>& ids, const std::vector<double>& v
   MPI_Allreduce(MPI_IN_PLACE, &max_value, 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
 }
 
+// the peak resident memory of this process (MB)
+double peak_rss_mb() {
+  struct rusage usage;
+  getrusage(RUSAGE_SELF, &usage);
+  return static_cast<double>(usage.ru_maxrss) / 1024.0;  // (KB on Linux)
+}
+
+// one API alone (--api dist or legacy): construction, the product against
+// the kernel on sampled rows, factorization, the solve of A x = A v; then the
+// peak resident memory per rank.  `dist` keeps no copy of every point: the
+// points come from the hash of their ids.
+int single_api_run(bool dist, Problem& problem, int nrhs, int argc, char** argv) {
+  int rank = 0, size = 1;
+  MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+  MPI_Comm_size(MPI_COMM_WORLD, &size);
+  const int64_t n = problem.n;
+  int dimension = 3;
+  Handles h;
+  make_handles(h, argc, argv);
+  double format_d = 0.0, tol_comp = 0.0;
+  d_c_bpack_getoption(&h.option, "format", &format_d);
+  d_c_bpack_getoption(&h.option, "tol_comp", &tol_comp);
+  if (rank == 0) {
+    std::cout << "single-API run (" << (dist ? "distributed64" : "legacy") << "): format " << format_d
+              << ", N " << n << ", " << size << " ranks, l " << problem.length << ", nugget "
+              << problem.nugget << ", tol_comp " << tol_comp << std::endl;
+  }
+  d_c_bpack_printoption(&h.option, &h.ptree);
+  const double rss_before = peak_rss_mb();
+  std::vector<int64_t> ids;  // the rows this rank holds: input order (dist) or tree order (legacy)
+  double t0 = MPI_Wtime();
+  if (dist) {
+    std::vector<double> points;
+    for (int64_t id = 1; id <= n; ++id) {
+      if (input_owner(id, size) != rank) continue;
+      ids.push_back(id);
+      points.resize(points.size() + 3);
+      Problem::point(id, points.data() + points.size() - 3);
+    }
+    int64_t n64 = n, input_local = static_cast<int64_t>(ids.size()), internal_local = 0;
+    int bounds_provided = 0;
+    d_c_bpack_construct_init_distributed64(&n64, &input_local, &dimension, ids.data(), points.data(),
+                                           &bounds_provided, nullptr, &internal_local, &h.bmat, &h.option,
+                                           &h.stats, &h.msh, &h.ker, &h.ptree);
+    std::vector<double>().swap(points);
+    d_c_bpack_construct_element_compute_distributed64(&h.bmat, &h.option, &h.stats, &h.msh, &h.ker,
+                                                      &h.ptree, &entry64, &block64, &problem);
+  } else {
+    d_c_bpack_set_I_option(&h.option, "cpp", 1);
+    int npo = static_cast<int>(n), nlevel = 0, tree = npo, local = 0;
+    std::vector<int> permutation(static_cast<size_t>(n));
+    d_c_bpack_construct_init(&npo, &dimension, problem.all.data(), nullptr, &nlevel, &tree,
+                             permutation.data(), &local, &h.bmat, &h.option, &h.stats, &h.msh, &h.ker,
+                             &h.ptree, nullptr, nullptr, &problem);
+    d_c_bpack_construct_element_compute(&h.bmat, &h.option, &h.stats, &h.msh, &h.ker, &h.ptree,
+                                        &legacy_entry, &legacy_block, &problem);
+    int first = 0, count = 0, global = 0;
+    d_c_bpack_localindices(&h.msh, &first, &count, &global);
+    for (int r = 0; r < count; ++r) ids.push_back(permutation[static_cast<size_t>(first - 1 + r)]);
+  }
+  const double t_construct = MPI_Wtime() - t0;
+  const size_t nloc = ids.size();
+  int nl = static_cast<int>(nloc);
+  std::vector<double> v(nloc * nrhs), y(nloc * nrhs), x(nloc * nrhs);
+  for (int c = 0; c < nrhs; ++c) {
+    for (size_t r = 0; r < nloc; ++r) v[r + c * nloc] = rhs_value(ids[r], c);
+  }
+  const char trans = 'N';
+  d_c_bpack_mult(&trans, v.data(), y.data(), &nl, &nl, &nrhs, &h.bmat, &h.option, &h.stats, &h.ptree);
+  // the product against the kernel on sampled rows (column 0)
+  const int samples = static_cast<int>(std::min<int64_t>(16, n));
+  std::vector<double> exact(static_cast<size_t>(samples), 0.0), computed(static_cast<size_t>(samples), 0.0);
+  std::unordered_map<int64_t, size_t> slot;
+  for (size_t r = 0; r < nloc; ++r) slot[ids[r]] = r;
+  for (int s = 0; s < samples; ++s) {
+    const int64_t g = 1 + (static_cast<int64_t>(s) * 7919) % n;
+    double xg[3], xr[3], sum = 0.0;
+    problem.coordinates(g, xg);
+    for (size_t r = 0; r < nloc; ++r) {
+      problem.coordinates(ids[r], xr);
+      sum += problem.kernel(g, ids[r], xg, xr) * v[r];
+    }
+    exact[static_cast<size_t>(s)] = sum;
+    const auto it = slot.find(g);
+    if (it != slot.end()) computed[static_cast<size_t>(s)] = y[it->second];
+  }
+  MPI_Allreduce(MPI_IN_PLACE, exact.data(), samples, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(MPI_IN_PLACE, computed.data(), samples, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+  double product_error = 0.0, product_scale = 0.0;
+  for (int s = 0; s < samples; ++s) {
+    product_error = std::max(product_error, std::abs(computed[static_cast<size_t>(s)] - exact[static_cast<size_t>(s)]));
+    product_scale = std::max(product_scale, std::abs(exact[static_cast<size_t>(s)]));
+  }
+  t0 = MPI_Wtime();
+  d_c_bpack_factor(&h.bmat, &h.option, &h.stats, &h.ptree, &h.msh);
+  const double t_factor = MPI_Wtime() - t0;
+  d_c_bpack_solve(x.data(), y.data(), &nl, &nrhs, &h.bmat, &h.option, &h.stats, &h.ptree);
+  double recovery[2] = {0.0, 0.0};
+  for (size_t k = 0; k < nloc * nrhs; ++k) {
+    recovery[0] += (x[k] - v[k]) * (x[k] - v[k]);
+    recovery[1] += v[k] * v[k];
+  }
+  MPI_Allreduce(MPI_IN_PLACE, recovery, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+  double rss[3] = {peak_rss_mb(), peak_rss_mb(), rss_before};
+  MPI_Allreduce(MPI_IN_PLACE, &rss[0], 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+  MPI_Allreduce(MPI_IN_PLACE, &rss[1], 1, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+  MPI_Allreduce(MPI_IN_PLACE, &rss[2], 1, MPI_DOUBLE, MPI_MAX, MPI_COMM_WORLD);
+  const double relative_product = product_error / std::max(product_scale, 1e-300);
+  const int failures = relative_product <= 100.0 * tol_comp ? 0 : 1;
+  if (rank == 0) {
+    std::cout << std::setprecision(4)
+              << "single-API check (" << (dist ? "distributed64" : "legacy") << "): construction "
+              << t_construct << " s, factor " << t_factor << " s\n"
+              << "  product A v vs the kernel on " << samples << " rows: " << relative_product
+              << " (max, relative)\n"
+              << "  solve of A x = A v: |x - v| / |v| = " << std::sqrt(recovery[0] / recovery[1]) << "\n"
+              << "  peak resident memory per rank: max " << rss[0] << " MB, mean " << rss[1] / size
+              << " MB (before the matrix: max " << rss[2] << " MB)\n"
+              << "single-API test " << (failures == 0 ? "PASSED" : "FAILED") << std::endl;
+  }
+  return failures;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -238,17 +378,31 @@ int main(int argc, char** argv) {
   problem.n = 20000;
   problem.rank = rank;
   int nrhs = 2;
+  std::string api = "both";
   for (int a = 1; a + 1 < argc; ++a) {
+    if (std::strcmp(argv[a], "--api") == 0) api = argv[a + 1];
     if (std::strcmp(argv[a], "--points") == 0) problem.n = std::atoll(argv[a + 1]);
     if (std::strcmp(argv[a], "--kernel_length") == 0) problem.length = std::atof(argv[a + 1]);
     if (std::strcmp(argv[a], "--kernel_nugget") == 0) problem.nugget = std::atof(argv[a + 1]);
     if (std::strcmp(argv[a], "--rhs") == 0) nrhs = std::atoi(argv[a + 1]);
   }
   const int n = static_cast<int>(problem.n);
-  problem.all.resize(static_cast<size_t>(n) * 3);
-  for (int64_t id = 1; id <= n; ++id) Problem::point(id, problem.all.data() + 3 * (id - 1));
+  if (api != "dist") {  // (the legacy API's callbacks take ids only)
+    problem.all.resize(static_cast<size_t>(n) * 3);
+    for (int64_t id = 1; id <= n; ++id) Problem::point(id, problem.all.data() + 3 * (id - 1));
+  }
   int dimension = 3;
   int failures = 0;
+  if (api == "dist" || api == "legacy") {
+    failures = single_api_run(api == "dist", problem, nrhs, argc, argv);
+    MPI_Finalize();
+    return failures;
+  }
+  if (api != "both") {
+    if (rank == 0) std::cerr << "--api: both, dist or legacy" << std::endl;
+    MPI_Finalize();
+    return 2;
+  }
 
   {
     Handles legacy, dist;
@@ -409,7 +563,12 @@ int main(int argc, char** argv) {
     compare_by_id(legacy_ids, z_legacy, nrhs, my_ids, z_dist, dz, sz, size);
 
     const double relative_product = product_error / std::max(product_scale, 1e-300);
-    if (tree_mismatches != 0 || map_mismatches != 0 || !(relative_product <= 100.0 * tol_comp)) failures = 1;
+    const double recovery_dist = std::sqrt(recovery[0] / recovery[1]);
+    const double recovery_legacy = std::sqrt(recovery[2] / recovery[3]);
+    if (tree_mismatches != 0 || map_mismatches != 0 || !(relative_product <= 100.0 * tol_comp) ||
+        !(recovery_dist <= 10.0 * recovery_legacy + 1e-12)) {
+      failures = 1;
+    }
     if (rank == 0) {
       auto rel = [](double d, double s) { return d / std::max(s, 1e-300); };
       std::cout << std::setprecision(4)
