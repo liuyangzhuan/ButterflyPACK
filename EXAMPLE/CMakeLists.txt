@@ -331,6 +331,26 @@ add_executable(cmatern2d_h2 ${CMATERN2DH2})
 target_link_libraries(cmatern2d_h2 ${all_link_libs_d})
 endif()
 
+# 2D volume integral equation H2 tests (Laplace; Helmholtz/Lippmann-Schwinger).  Their exact
+# matrix-vector product is an FFT convolution on the grid, so they need MPI FFTW (fftw3_mpi and
+# fftw3-mpi.h beside the FFTW library the build uses).
+if (enable_mpi AND enable_fftw AND ((CMAKE_CXX_COMPILER_ID STREQUAL "GNU") OR (CMAKE_CXX_COMPILER_ID STREQUAL "PGI") OR (CMAKE_CXX_COMPILER_ID STREQUAL "Intel")))
+list(GET FFTW_LIB 0 IE2D_FFTW_FIRST)
+get_filename_component(IE2D_FFTW_LIBDIR "${IE2D_FFTW_FIRST}" DIRECTORY)
+find_library(IE2D_FFTW_MPI_LIB NAMES fftw3_mpi HINTS "${IE2D_FFTW_LIBDIR}")
+find_path(IE2D_FFTW_MPI_INCLUDE NAMES fftw3-mpi.h HINTS "${IE2D_FFTW_LIBDIR}/../include")
+if (IE2D_FFTW_MPI_LIB AND IE2D_FFTW_MPI_INCLUDE)
+add_executable(claplace2d_h2 Laplace2D_H2Test_Driver.cpp)
+target_include_directories(claplace2d_h2 PRIVATE ${IE2D_FFTW_MPI_INCLUDE})
+target_link_libraries(claplace2d_h2 ${IE2D_FFTW_MPI_LIB} ${all_link_libs_d})
+add_executable(chelmholtz2d_h2 Helmholtz2D_H2Test_Driver.cpp)
+target_include_directories(chelmholtz2d_h2 PRIVATE ${IE2D_FFTW_MPI_INCLUDE})
+target_link_libraries(chelmholtz2d_h2 ${IE2D_FFTW_MPI_LIB} ${all_link_libs_z})
+else()
+message(STATUS "claplace2d_h2 and chelmholtz2d_h2 are not built: fftw3_mpi or fftw3-mpi.h was not found")
+endif()
+endif()
+
 
 if ((CMAKE_CXX_COMPILER_ID STREQUAL "GNU") OR (CMAKE_CXX_COMPILER_ID STREQUAL "PGI") OR (CMAKE_CXX_COMPILER_ID STREQUAL "Intel"))
 set(CVIE3DT VIE3D_tensor_Driver.cpp G2D/bessel.cpp)
