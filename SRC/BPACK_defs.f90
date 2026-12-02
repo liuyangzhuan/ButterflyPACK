@@ -838,6 +838,13 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         integer::RecLR_leaf !< bottom level operations in a recursive merge-based LR compression: SVD, RRQR, ACA, BACA
         real(kind=8):: near_para !< parameters used to determine whether two groups are nearfield or farfield pair
         real(kind=8):: knn_near_para !< parameters used to determine whether two groups are nearfield or farfield pair, used for knn search
+                                     !< (a point's candidates: the points of the leaf groups whose ancestors are all near its leaf's,
+                                     !< |c_P - c_Q| <= knn_near_para*(r_P + r_Q)/2).  With every leaf holding more than knn points,
+                                     !< knn_near_para = 6 is the most any points need: the lists are then exact (a point's k-th
+                                     !< neighbour lies within 2 r of its leaf's centre; 10 if a group's radius may exceed its
+                                     !< parent's).  The default 3 is exact on smoothly distributed points (about 2.4 needed for
+                                     !< leaves of 200 points in 3D) at far fewer candidates, but can miss the neighbours of a point
+                                     !< grouped across a gap with a distant cluster (up to 6 needed); below about 2.5 even smooth points lose neighbours.
         real(kind=8):: scale_factor !< parameters used to scale matrix entries
         integer::rmax !< maximum rank truncation
         integer:: elem_extract !< 1: use user-defined element extraction 0: use user-defined formula
