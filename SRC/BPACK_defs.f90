@@ -957,6 +957,12 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         integer, allocatable:: old2new(:) !< index mapping from old ordering to new ordering
         integer, allocatable::pretree(:) !< dimension 2**Maxlevel containing box size of each leaf node
         integer, allocatable::nns(:, :) !< index (after permutation) of k-nearest neighbours for each point
+        !< (not allocated for a distributed64 matrix: each rank holds its own range's lists in the
+        !< state below, read with BPACK_knn_fetch, or BPACK_knn_stage and BPACK_knn_lookup)
+        type(c_ptr) :: dist64 = c_null_ptr !< (distributed64) the matrix's state (C_BPACK_wrapper.cpp; owned by
+                                           !< Bmatrix%dist64): its points' window, and with knn > 0 its lists'
+        integer, allocatable:: knn_edges(:) !< (distributed64) the points whose lists are staged (sorted, distinct)
+        integer, allocatable:: knn_rows(:, :) !< (distributed64) their lists, size(knn_edges) x knn
         type(basisgroup), allocatable:: basis_group(:)
     end type mesh
 

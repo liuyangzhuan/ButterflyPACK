@@ -2284,6 +2284,37 @@ contains
       bmat%dist64 = dist64_ptr
    end subroutine C_BPACK_Set_Dist64
 
+!>**** C interface of the last step of the initialization of a distributed64 matrix of format 1, 2, 3 or 5,
+   !> after c_bpack_set_dist64 (collective): its mesh gets the state (msh%dist64), and with knn > 0 the
+   !> points' nearest neighbours are found across the ranks (FindKNNs_distributed64)
+   !> @param bmat_Cptr, option_Cptr, stats_Cptr, msh_Cptr, ker_Cptr, ptree_Cptr: as c_bpack_construct_init's
+   subroutine C_BPACK_Dist64_Attach(bmat_Cptr, option_Cptr, stats_Cptr, msh_Cptr, ker_Cptr, ptree_Cptr) bind(c, name="c_bpack_dist64_attach_fortran")
+      implicit none
+      type(c_ptr) :: bmat_Cptr
+      type(c_ptr) :: option_Cptr
+      type(c_ptr) :: stats_Cptr
+      type(c_ptr) :: msh_Cptr
+      type(c_ptr) :: ker_Cptr
+      type(c_ptr) :: ptree_Cptr
+      type(Hoption), pointer::option
+      type(Hstat), pointer::stats
+      type(mesh), pointer::msh
+      type(kernelquant), pointer::ker
+      type(Bmatrix), pointer::bmat
+      type(proctree), pointer::ptree
+
+      call c_f_pointer(bmat_Cptr, bmat)
+      call c_f_pointer(option_Cptr, option)
+      call c_f_pointer(stats_Cptr, stats)
+      call c_f_pointer(msh_Cptr, msh)
+      call c_f_pointer(ker_Cptr, ker)
+      call c_f_pointer(ptree_Cptr, ptree)
+      call BPACK_require(msh%distributed64 .and. c_associated(bmat%dist64), &
+                         'c_bpack_dist64_attach_fortran: not a distributed64 matrix')
+      msh%dist64 = bmat%dist64
+      if (option%knn > 0) call FindKNNs_distributed64(option, msh, ker, stats, ptree)
+   end subroutine C_BPACK_Dist64_Attach
+
 
    subroutine C_BPACK_Set_Mesh_H2(N, new2old, idxs, idxe, nproc, rank_idxs, rank_idxe, nmin_leaf, msh_Cptr) bind(c, name="c_bpack_set_mesh_h2")
       implicit none

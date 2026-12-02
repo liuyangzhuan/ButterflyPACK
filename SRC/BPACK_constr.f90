@@ -3681,6 +3681,7 @@ contains
       integer b, a, ii, i, j, k, r, u, nold, rn, cr, cc, iii, tmpn, edge, maxmn, nq
       integer total, off, woff, joff, goff, npass, nblkit
       integer, allocatable :: rank(:), rank0(:), itr(:), itrmax(:), rmin(:), perms(:), sel(:)
+      integer, allocatable :: nnm(:, :), nnn(:, :)  ! (a block's knn lists of its rows, columns)
       integer, allocatable :: coff(:), jof(:), ruw(:), jpw(:)
       integer(c_int), allocatable :: mm(:), nn(:), rest(:), bl(:), rul(:), jpl(:), rskl(:), rnl(:), ncl(:), nrl(:)
       integer(c_int), allocatable :: colsl(:), rowsl(:)
@@ -3761,13 +3762,15 @@ contains
          do b = 1, nb
             blk => blks(b)%p
             allocate (sel(max(blk%M, blk%N)*option%knn))
+            allocate (nnm(blk%M, option%knn), nnn(blk%N, option%knn))
+            call BPACK_knn_fetch_range(msh, option, blk%headm, blk%M, nnm)
+            call BPACK_knn_fetch_range(msh, option, blk%headn, blk%N, nnn)
             cc = 0
             do i = 1, blk%M
-               edge = blk%headm + i - 1
                do iii = 1, option%knn
-                  if (msh%nns(edge, iii) >= blk%headn .and. msh%nns(edge, iii) <= blk%headn + blk%N - 1) then
+                  if (nnm(i, iii) >= blk%headn .and. nnm(i, iii) <= blk%headn + blk%N - 1) then
                      cc = cc + 1
-                     sel(cc) = msh%nns(edge, iii) + 1 - blk%headn
+                     sel(cc) = nnm(i, iii) + 1 - blk%headn
                   endif
                enddo
             enddo
@@ -3776,18 +3779,17 @@ contains
             if (cc > 0) kcols(b)%v = sel(1:cc)
             cr = 0
             do j = 1, blk%N
-               edge = blk%headn + j - 1
                do iii = 1, option%knn
-                  if (msh%nns(edge, iii) >= blk%headm .and. msh%nns(edge, iii) <= blk%headm + blk%M - 1) then
+                  if (nnn(j, iii) >= blk%headm .and. nnn(j, iii) <= blk%headm + blk%M - 1) then
                      cr = cr + 1
-                     sel(cr) = msh%nns(edge, iii) + 1 - blk%headm
+                     sel(cr) = nnn(j, iii) + 1 - blk%headm
                   endif
                enddo
             enddo
             tmpn = cr
             if (cr > 0) call remove_dup_int(sel, tmpn, cr)
             if (cr > 0) krows(b)%v = sel(1:cr)
-            deallocate (sel)
+            deallocate (sel, nnm, nnn)
             if (cr > 0 .and. cc > 0) then
                nac = nac + 1
                bl(nac) = b

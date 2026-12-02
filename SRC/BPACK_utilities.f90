@@ -616,6 +616,8 @@ contains
          if(present(stats))call LogMemory(stats, -SIZEOF(msh%nns)/1024.0d3)
          deallocate (msh%nns)
       endif
+      if (allocated(msh%knn_edges)) deallocate (msh%knn_edges)
+      if (allocated(msh%knn_rows)) deallocate (msh%knn_rows)
       if (allocated(msh%new2old))then
          if(present(stats))call LogMemory(stats, -SIZEOF(msh%new2old)/1024.0d3)
          deallocate (msh%new2old)

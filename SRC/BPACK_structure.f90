@@ -24,6 +24,36 @@ module BPACK_structure
    use BPACK_Utilities
    use BPACK_DEFS
    use MISC_Utilities
+   use BPACK_GPU, only: c_bpack_env_trace
+
+   !>**** the k-nearest-neighbour lists of a distributed64 matrix (C_BPACK_wrapper.cpp): the points'
+   !> dimension and coordinates by ranges of the tree order, the lists' window, and lists by tree index
+   interface
+      integer(c_int) function c_bpack_dist64_point_dimension(dist64) bind(c, name="c_bpack_dist64_point_dimension")
+         use iso_c_binding
+         type(c_ptr), value :: dist64
+      end function c_bpack_dist64_point_dimension
+      subroutine c_bpack_dist64_fetch_coordinates(dist64, nranges, first, count, xyz) bind(c, name="c_bpack_dist64_fetch_coordinates")
+         use iso_c_binding
+         type(c_ptr), value :: dist64
+         integer(c_int), value :: nranges
+         integer(c_int64_t) :: first(*), count(*)
+         real(c_double) :: xyz(*)
+      end subroutine c_bpack_dist64_fetch_coordinates
+      subroutine c_bpack_dist64_set_knn(dist64, knn, nloc, lists) bind(c, name="c_bpack_dist64_set_knn")
+         use iso_c_binding
+         type(c_ptr), value :: dist64
+         integer(c_int), value :: knn, nloc
+         integer(c_int) :: lists(*)
+      end subroutine c_bpack_dist64_set_knn
+      subroutine c_bpack_dist64_fetch_knn(dist64, n, edges, lists) bind(c, name="c_bpack_dist64_fetch_knn")
+         use iso_c_binding
+         type(c_ptr), value :: dist64
+         integer(c_int), value :: n
+         integer(c_int) :: edges(*), lists(*)
+      end subroutine c_bpack_dist64_fetch_knn
+   end interface
+
 contains
 
 ! far is returning 1, near if returning 0
@@ -1494,6 +1524,7 @@ end function distance_geo
 
       real(kind=8), allocatable :: dist_gram(:, :)
       integer, allocatable:: rows_gram(:), cols_gram(:)
+      integer(kind=8) filled, sumk
 #ifdef HAVE_OPENMP
 !$omp threadprivate(my_tid)
 #endif
@@ -1648,8 +1679,343 @@ end function distance_geo
 
       t2 = MPI_Wtime()
       if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) "Finding neighbours time: ", t2 - t1
+      if (c_bpack_env_trace('phase'//c_null_char) /= 0 .and. ptree%MyID == Main_ID) then
+         filled = 0
+         sumk = 0
+         do ii = 1, option%knn
+            do iii = 1, msh%Nunk
+               if (msh%nns(iii, ii) /= 0) filled = filled + 1
+               sumk = mod(sumk + BPACK_knn_term(iii, ii, msh%nns(iii, ii)), 2147483647_8)
+            enddo
+         enddo
+         write (*, '(A,I0,A,I0,A,I0,A,I0,A,Es11.3,A)') '[knn] lists (legacy): N ', msh%Nunk, ', knn ', option%knn, &
+            ', filled ', filled, ', checksum ', sumk, '; search ', t2 - t1, ' s'
+      endif
 
    end subroutine FindKNNs
+
+   !>**** One term of the checksum of k-nearest-neighbour lists (BPACK_TRACE=phase: FindKNNs and
+   !> FindKNNs_distributed64 print it, so the two APIs' lists can be compared): the k-th neighbour nbr
+   !> of point row, weighted by its place, modulo 2^31 - 1 (a sum of terms is independent of the order)
+   integer(kind=8) function BPACK_knn_term(row, k, nbr)
+      implicit none
+      integer row, k, nbr
+      integer(kind=8), parameter :: p = 2147483647_8
+      integer(kind=8) w
+
+      w = mod(int(row, 8)*1000003_8 + int(k, 8)*7919_8, p) + 1
+      BPACK_knn_term = mod(int(nbr, 8)*w, p)
+   end function BPACK_knn_term
+
+   !>**** FindKNNs for a distributed64 matrix (msh%distributed64, nogeo 0; msh%nns stays unallocated):
+   !> each rank finds the lists of its own range of the tree order only, among the candidates FindKNNs
+   !> takes (the points of the leaf groups near the point's own, append_nlist with knn_near_para) and in
+   !> its arithmetic (distance_geo, quick_sort), so on the same tree the lists are FindKNNs'.  The
+   !> candidates' coordinates come from their ranks in one fetch (c_bpack_dist64_fetch_coordinates); the
+   !> lists go to their window (c_bpack_dist64_set_knn, collective), which BPACK_knn_fetch and
+   !> BPACK_knn_stage read.
+   subroutine FindKNNs_distributed64(option, msh, ker, stats, ptree)
+      implicit none
+      type(Hoption)::option
+      type(Hstat)::stats
+      type(mesh)::msh
+      type(kernelquant)::ker
+      type(proctree)::ptree
+      integer knn, Maxgroup, Maxlevel, leaf0, leaf1, Bidxs, Bidxe, nloc, own, g, ii, iii, jj, jjj, kk
+      integer Dimn, d, nr, sz, maxcand, cand, pi, pj, rlast, ierr
+      integer(kind=8) total, filled, sumk
+      integer(kind=8), allocatable :: rfirst(:), rcount(:)
+      integer, allocatable :: slot(:), nns_loc(:, :), order(:), edge_temp(:)
+      logical, allocatable :: need(:)
+      real(kind=8), allocatable :: xyzh(:, :), distance(:)
+      real(kind=8) t1, t2, dis, vals(2), lo(2), hi(2), sm(2)
+
+      knn = option%knn
+      t1 = MPI_Wtime()
+      call BPACK_require(c_associated(msh%dist64), 'FindKNNs_distributed64: the mesh has no distributed64 state')
+      Maxgroup = size(msh%basis_group, 1)
+      Maxlevel = GetTreelevel(Maxgroup) - 1
+      leaf0 = 2**Maxlevel
+      leaf1 = 2**(Maxlevel + 1) - 1
+      nloc = max(0, msh%idxe - msh%idxs + 1)
+
+      !>**** this rank's leaf groups: those of its range (the ranks' ranges are unions of groups)
+      Bidxs = leaf1 + 1
+      Bidxe = leaf0 - 1
+      do g = leaf0, leaf1
+         if (msh%basis_group(g)%tail >= msh%basis_group(g)%head .and. msh%basis_group(g)%head >= msh%idxs &
+             .and. msh%basis_group(g)%tail <= msh%idxe) then
+            Bidxs = min(Bidxs, g)
+            Bidxe = max(Bidxe, g)
+         endif
+      enddo
+      own = 0
+      do g = Bidxs, Bidxe
+         own = own + max(0, msh%basis_group(g)%tail - msh%basis_group(g)%head + 1)
+      enddo
+      call BPACK_require(own == nloc, 'FindKNNs_distributed64: the leaf groups do not tile this rank''s range')
+
+      !>**** the near leaf groups of each own one, as FindKNNs lists them
+      do ii = Bidxs, Bidxe
+         msh%basis_group(ii)%nn = 0
+      enddo
+      if (Bidxs <= Bidxe) then
+         call append_nlist(ker, option, stats, msh, ptree, 1, 1, 0, Bidxs, Bidxe)
+         do ii = Bidxs, Bidxe
+            if (msh%basis_group(ii)%nn > 0) then
+               allocate (msh%basis_group(ii)%nlist(msh%basis_group(ii)%nn))
+               msh%basis_group(ii)%nn = 0
+            endif
+         enddo
+         call append_nlist(ker, option, stats, msh, ptree, 1, 1, 1, Bidxs, Bidxe)
+      endif
+
+      !>**** the candidates' coordinates: the own and near leaf groups, in runs of the tree order
+      allocate (need(leaf0:leaf1), slot(leaf0:leaf1))
+      need = .false.
+      slot = -1
+      maxcand = 0
+      do ii = Bidxs, Bidxe
+         need(ii) = .true.
+         cand = 0
+         do jj = 1, msh%basis_group(ii)%nn
+            g = msh%basis_group(ii)%nlist(jj)
+            need(g) = .true.
+            cand = cand + max(0, msh%basis_group(g)%tail - msh%basis_group(g)%head + 1)
+         enddo
+         maxcand = max(maxcand, cand)
+      enddo
+      allocate (rfirst(leaf1 - leaf0 + 1), rcount(leaf1 - leaf0 + 1))
+      nr = 0
+      total = 0
+      rlast = -1
+      do g = leaf0, leaf1
+         if (.not. need(g)) cycle
+         sz = msh%basis_group(g)%tail - msh%basis_group(g)%head + 1
+         if (sz <= 0) cycle
+         slot(g) = int(total)
+         if (nr > 0 .and. msh%basis_group(g)%head == rlast + 1) then
+            rcount(nr) = rcount(nr) + sz
+         else
+            nr = nr + 1
+            rfirst(nr) = msh%basis_group(g)%head - 1  ! (0-based)
+            rcount(nr) = sz
+         endif
+         rlast = msh%basis_group(g)%tail
+         total = total + sz
+      enddo
+      call BPACK_require(total < huge(1), 'FindKNNs_distributed64: too many candidate points on a rank')
+      Dimn = c_bpack_dist64_point_dimension(msh%dist64)
+      allocate (xyzh(max(Dimn, 1), max(total, 1_8)))
+      if (nr > 0) call c_bpack_dist64_fetch_coordinates(msh%dist64, nr, rfirst, rcount, xyzh)
+      deallocate (rfirst, rcount)
+
+      !>**** the lists of the own points
+      allocate (nns_loc(knn, max(nloc, 1)))
+      nns_loc = 0
+#ifdef HAVE_OPENMP
+      !$omp parallel default(shared) private(ii, iii, jj, jjj, g, kk, pi, pj, d, dis, distance, order, edge_temp)
+#endif
+      allocate (distance(max(maxcand, 1)), order(max(maxcand, 1)), edge_temp(max(maxcand, 1)))
+#ifdef HAVE_OPENMP
+      !$omp do schedule(dynamic)
+#endif
+      do ii = Bidxs, Bidxe
+         do iii = msh%basis_group(ii)%head, msh%basis_group(ii)%tail
+            pi = slot(ii) + iii - msh%basis_group(ii)%head + 1
+            kk = 0
+            do jj = 1, msh%basis_group(ii)%nn
+               g = msh%basis_group(ii)%nlist(jj)
+               do jjj = msh%basis_group(g)%head, msh%basis_group(g)%tail
+                  if (iii /= jjj) then
+                     kk = kk + 1
+                     pj = slot(g) + jjj - msh%basis_group(g)%head + 1
+                     dis = 0d0
+                     do d = 1, Dimn
+                        dis = dis + (xyzh(d, pi) - xyzh(d, pj))**2
+                     enddo
+                     distance(kk) = dis
+                     edge_temp(kk) = jjj
+                  endif
+               enddo
+            enddo
+            call quick_sort(distance, order, kk)
+            kk = min(kk, knn)
+            nns_loc(1:kk, iii - msh%idxs + 1) = edge_temp(order(1:kk))
+         enddo
+      enddo
+#ifdef HAVE_OPENMP
+      !$omp end do
+#endif
+      deallocate (distance, order, edge_temp)
+#ifdef HAVE_OPENMP
+      !$omp end parallel
+#endif
+      do ii = Bidxs, Bidxe
+         if (allocated(msh%basis_group(ii)%nlist)) deallocate (msh%basis_group(ii)%nlist)
+         msh%basis_group(ii)%nn = 0
+      enddo
+      deallocate (need, slot, xyzh)
+
+      call c_bpack_dist64_set_knn(msh%dist64, knn, nloc, nns_loc)
+      t2 = MPI_Wtime()
+
+      vals(1) = t2 - t1
+      vals(2) = dble(total - nloc)
+      call MPI_ALLREDUCE(vals, lo, 2, MPI_DOUBLE_PRECISION, MPI_MIN, ptree%Comm, ierr)
+      call MPI_ALLREDUCE(vals, hi, 2, MPI_DOUBLE_PRECISION, MPI_MAX, ptree%Comm, ierr)
+      call MPI_ALLREDUCE(vals, sm, 2, MPI_DOUBLE_PRECISION, MPI_SUM, ptree%Comm, ierr)
+      if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) "Finding neighbours time: ", hi(1)
+      if (c_bpack_env_trace('phase'//c_null_char) /= 0) then
+         filled = 0
+         sumk = 0
+         do iii = 1, nloc
+            do kk = 1, knn
+               if (nns_loc(kk, iii) /= 0) filled = filled + 1
+               sumk = mod(sumk + BPACK_knn_term(msh%idxs + iii - 1, kk, nns_loc(kk, iii)), 2147483647_8)
+            enddo
+         enddo
+         call MPI_ALLREDUCE(MPI_IN_PLACE, filled, 1, MPI_INTEGER8, MPI_SUM, ptree%Comm, ierr)
+         call MPI_ALLREDUCE(MPI_IN_PLACE, sumk, 1, MPI_INTEGER8, MPI_SUM, ptree%Comm, ierr)
+         sumk = mod(sumk, 2147483647_8)
+         if (ptree%MyID == Main_ID) write (*, '(A,I0,A,I0,A,I0,A,I0,A,Es11.3,A,3Es11.3)') &
+            '[knn] lists (distributed64): N ', msh%Nunk, ', knn ', knn, ', filled ', filled, ', checksum ', sumk, &
+            '; search (max) ', hi(1), ' s; candidates from other ranks (min / mean / max over ranks)', &
+            lo(2), sm(2)/ptree%nproc, hi(2)
+      endif
+      deallocate (nns_loc)
+   end subroutine FindKNNs_distributed64
+
+   !>**** The k-nearest-neighbour lists of n points given by tree index: lists(j, k) is the k-th
+   !> neighbour of edges(j), 0 past the last.  A distributed64 matrix (msh%nns not allocated) fetches
+   !> them from their ranks: MPI one-sided, so from serial code only (inside a parallel region,
+   !> BPACK_knn_stage before it and BPACK_knn_lookup in it).
+   subroutine BPACK_knn_fetch(msh, option, n, edges, lists)
+      implicit none
+      type(mesh)::msh
+      type(Hoption)::option
+      integer n, edges(*), lists(n, *)
+      integer j, k
+
+      if (n <= 0 .or. option%knn <= 0) return
+      if (msh%distributed64) then
+         call BPACK_require(c_associated(msh%dist64), 'BPACK_knn_fetch: the mesh has no distributed64 state')
+         call c_bpack_dist64_fetch_knn(msh%dist64, n, edges, lists)
+      else
+         do k = 1, option%knn
+            do j = 1, n
+               lists(j, k) = msh%nns(edges(j), k)
+            enddo
+         enddo
+      endif
+   end subroutine BPACK_knn_fetch
+
+   !>**** BPACK_knn_fetch of the points first .. first + count - 1
+   subroutine BPACK_knn_fetch_range(msh, option, first, count, lists)
+      implicit none
+      type(mesh)::msh
+      type(Hoption)::option
+      integer first, count, lists(count, *)
+      integer, allocatable :: edges(:)
+      integer j
+
+      if (count <= 0 .or. option%knn <= 0) return
+      if (msh%distributed64) then
+         allocate (edges(count))
+         do j = 1, count
+            edges(j) = first + j - 1
+         enddo
+         call BPACK_knn_fetch(msh, option, count, edges, lists)
+         deallocate (edges)
+      else
+         lists(1:count, 1:option%knn) = msh%nns(first:first + count - 1, 1:option%knn)
+      endif
+   end subroutine BPACK_knn_fetch_range
+
+   !>**** Before a parallel region that reads lists (BPACK_knn_lookup), in serial code: a distributed64
+   !> matrix fetches the lists of the n points edges (any order, repeats allowed) into msh%knn_edges and
+   !> msh%knn_rows, until BPACK_knn_release; a legacy one holds them all already
+   subroutine BPACK_knn_stage(msh, option, n, edges)
+      implicit none
+      type(mesh)::msh
+      type(Hoption)::option
+      integer n, edges(*)
+      integer, allocatable :: sorted(:), order(:), distinct(:), rows(:, :)
+      integer j, nu
+
+      if (.not. msh%distributed64 .or. option%knn <= 0) return
+      call BPACK_require(.not. allocated(msh%knn_edges), 'BPACK_knn_stage: lists are staged already')
+      call BPACK_require(c_associated(msh%dist64), 'BPACK_knn_stage: the mesh has no distributed64 state')
+      nu = 0
+      if (n > 0) then
+         allocate (sorted(n), order(n))
+         sorted = edges(1:n)
+         call quick_sort_int(sorted, order, n)
+         do j = 1, n
+            if (nu == 0) then
+               nu = 1
+               sorted(1) = sorted(j)
+            elseif (sorted(j) /= sorted(nu)) then
+               nu = nu + 1
+               sorted(nu) = sorted(j)
+            endif
+         enddo
+      endif
+      allocate (distinct(nu), rows(max(nu, 1), option%knn))
+      if (nu > 0) then
+         distinct = sorted(1:nu)
+         call c_bpack_dist64_fetch_knn(msh%dist64, nu, distinct, rows)
+      endif
+      if (allocated(sorted)) deallocate (sorted, order)
+      call move_alloc(distinct, msh%knn_edges)
+      call move_alloc(rows, msh%knn_rows)
+   end subroutine BPACK_knn_stage
+
+   !>**** The end of BPACK_knn_stage's lists
+   subroutine BPACK_knn_release(msh)
+      implicit none
+      type(mesh)::msh
+
+      if (allocated(msh%knn_edges)) deallocate (msh%knn_edges)
+      if (allocated(msh%knn_rows)) deallocate (msh%knn_rows)
+   end subroutine BPACK_knn_release
+
+   !>**** BPACK_knn_fetch without MPI, so inside parallel regions too: a distributed64 matrix reads the
+   !> staged lists (BPACK_knn_stage), and stops the run on a point not staged
+   subroutine BPACK_knn_lookup(msh, option, n, edges, lists)
+      implicit none
+      type(mesh)::msh
+      type(Hoption)::option
+      integer n, edges(*), lists(n, *)
+      integer j, k, a, b, m, nu
+      logical found
+
+      if (n <= 0 .or. option%knn <= 0) return
+      if (.not. msh%distributed64) then
+         call BPACK_knn_fetch(msh, option, n, edges, lists)
+         return
+      endif
+      nu = 0
+      if (allocated(msh%knn_edges)) nu = size(msh%knn_edges)
+      do j = 1, n
+         a = 1
+         b = nu
+         do while (a < b)
+            m = (a + b)/2
+            if (msh%knn_edges(m) < edges(j)) then
+               a = m + 1
+            else
+               b = m
+            endif
+         enddo
+         found = .false.
+         if (nu > 0) found = msh%knn_edges(a) == edges(j)
+         call BPACK_require(found, 'BPACK_knn_lookup: a point whose lists were not staged (BPACK_knn_stage)')
+         do k = 1, option%knn
+            lists(j, k) = msh%knn_rows(a, k)
+         enddo
+      enddo
+   end subroutine BPACK_knn_lookup
 
    recursive subroutine append_nlist(ker, option, stats, msh, ptree, group_m, group_n, flag,Bidxs, Bidxe)
 

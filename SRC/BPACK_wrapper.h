@@ -65,6 +65,9 @@ void c_bpack_construct_init(int* Npo, int* Ndim, double* Locations, int* nns, in
 // of the tree order, then the matrix from the clustered tree; C_BPACK_wrapper.cpp)
 void c_bpack_tree_plan_fortran(int* N, int* Maxlevel, int* ranges, F2Cptr* option, F2Cptr* ptree);
 void c_bpack_construct_init_tree_fortran(int* N, int* Ndim, int* Maxlevel, double* centers, double* radii, double* boundaries, int* N_loc, F2Cptr* bmat, F2Cptr* option, F2Cptr* stats, F2Cptr* msh, F2Cptr* ker, F2Cptr* ptree);
+// (its last step, after c_bpack_set_dist64: the mesh's reference to the state, and with knn > 0 the points'
+// nearest neighbours found across the ranks; collective)
+void c_bpack_dist64_attach_fortran(F2Cptr* bmat, F2Cptr* option, F2Cptr* stats, F2Cptr* msh, F2Cptr* ker, F2Cptr* ptree);
 
 /*
  * Distributed 64-bit ordering interface (formats 1, 2, 3, 5 and 7).
@@ -77,8 +80,12 @@ void c_bpack_construct_init_tree_fortran(int* N, int* Ndim, int* Maxlevel, doubl
  *
  * Formats 1 (HODLR/HODBF, HODLR_use_gpu too), 2 (H matrix), 3 (HSS-BF) and 5
  * (BLR) need N_global < 2^31, nogeo 0 or 1 (1 with xyzsort 0), xyzsort 0, 1
- * or 2, knn 0, elem_extract 1 or 2 and both callbacks (the entries are taken
- * by blocks).  The points are clustered across the ranks as
+ * or 2, elem_extract 1 or 2 and both callbacks (the entries are taken by
+ * blocks).  With knn > 0 (and nogeo 0; nogeo 1 sets knn to 0, as
+ * c_bpack_construct_init does) each rank finds the nearest neighbours of its
+ * own points, among the candidates c_bpack_construct_init's search takes,
+ * and keeps only their lists, which the construction's knn steps fetch from
+ * their ranks.  The points are clustered across the ranks as
  * c_bpack_construct_init clusters the points listed in global-id order
  * (global_bounds is not used): with distinct sort keys the tree is that API's;
  * equal keys (points on a lattice) can order their ties differently.  No rank
