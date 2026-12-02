@@ -47,6 +47,12 @@ interface
       type(c_ptr), value :: h2_ptr
    end subroutine c_bpack_h2_delete
 
+   !>**** Frees the distributed64 state of a format 1, 2, 3 or 5 matrix (Bmatrix%dist64)
+   subroutine c_bpack_dist64_delete(dist64_ptr) bind(c, name="c_bpack_dist64_delete")
+      use iso_c_binding
+      type(c_ptr), value :: dist64_ptr
+   end subroutine c_bpack_dist64_delete
+
    !>**** The C++ wrapper applies an H2 matrix (format 7), which BPACK_Inv_Mult
    !> and BPACK_Mult have no case for.  These two catch, so a failure does not
    !> unwind through the Fortran frame that called them.
@@ -2073,6 +2079,142 @@ contains
    end subroutine C_BPACK_Construct_Init
 
 
+!>**** C interface of the tree plan of a distributed64 matrix of format 1, 2, 3 or 5: the depth of its cluster
+   !> tree and every process's range of the tree order, neither of which depends on the points
+   !> @param N: matrix size, < 2^31 (in)
+   !> @param Maxlevel: the depth, as Cluster_partition computes it (out)
+   !> @param ranges: process p's first and last tree index in ranges(2*p+1), ranges(2*p+2); first > last
+   !>        for a process without indices (out, 2*nproc)
+   !> @param option_Cptr, ptree_Cptr: the options and the process tree of the matrix (in)
+   subroutine C_BPACK_Tree_Plan(N, Maxlevel, ranges, option_Cptr, ptree_Cptr) bind(c, name="c_bpack_tree_plan_fortran")
+      implicit none
+      integer N, Maxlevel
+      integer ranges(*)
+      type(c_ptr) :: option_Cptr
+      type(c_ptr) :: ptree_Cptr
+      type(Hoption), pointer::option
+      type(proctree), pointer::ptree
+
+      call c_f_pointer(option_Cptr, option)
+      call c_f_pointer(ptree_Cptr, ptree)
+      Maxlevel = BPACK_Tree_Maxlevel(N, 0, option, ptree)
+      call BPACK_Tree_Ranges(N, Maxlevel, option, ptree, ranges(1:2*ptree%nproc))
+   end subroutine C_BPACK_Tree_Plan
+
+
+!>**** C interface of the initialization of a distributed64 matrix of format 1, 2, 3 or 5 from its cluster
+   !> tree (c_bpack_construct_init_distributed64 clusters the points without gathering them): the groups'
+   !> ranges are the halvings of 1..N (BPACK_Tree_Group_Ranges), their geometry is given.  No coordinates,
+   !> new2old or old2new are kept; the entry callbacks take tree indices (msh%distributed64).
+   !> @param N: matrix size (in)
+   !> @param Ndim: the points' dimension; 0 without geometry (nogeo 1) (in)
+   !> @param Maxlevel: the tree's depth, from c_bpack_tree_plan_fortran (in)
+   !> @param centers: Ndim x (2^(Maxlevel+1)-1), every group's center (in; unused when Ndim is 0)
+   !> @param radii: every group's radius (in)
+   !> @param boundaries: 2 x (2^(Maxlevel+1)-1), every group's CKD split: the dimension and the coordinate (in)
+   !> @param N_loc: the number of local row/column indices (out)
+   !> @param bmat_Cptr, option_Cptr, stats_Cptr, msh_Cptr, ker_Cptr, ptree_Cptr: as c_bpack_construct_init's
+   subroutine C_BPACK_Construct_Init_Tree(N, Ndim, Maxlevel, centers, radii, boundaries, N_loc, bmat_Cptr, option_Cptr, stats_Cptr, msh_Cptr, ker_Cptr, ptree_Cptr) bind(c, name="c_bpack_construct_init_tree_fortran")
+      implicit none
+      integer N, Ndim, Maxlevel, N_loc
+      real(kind=8) centers(*), radii(*), boundaries(*)
+      type(c_ptr) :: bmat_Cptr
+      type(c_ptr) :: option_Cptr
+      type(c_ptr) :: stats_Cptr
+      type(c_ptr) :: msh_Cptr
+      type(c_ptr) :: ker_Cptr
+      type(c_ptr) :: ptree_Cptr
+      type(Hoption), pointer::option
+      type(Hstat), pointer::stats
+      type(mesh), pointer::msh
+      type(kernelquant), pointer::ker
+      type(Bmatrix), pointer::bmat
+      type(proctree), pointer::ptree
+      integer threads_num, group, Maxgroup
+      integer, allocatable :: heads(:), tails(:)
+      character(len=1024)  :: strings
+
+      call c_f_pointer(option_Cptr, option)
+      call c_f_pointer(stats_Cptr, stats)
+      call c_f_pointer(ptree_Cptr, ptree)
+
+      allocate (bmat)
+      allocate (msh)
+      allocate (ker)
+      stats%Flop_Fill = 0
+      stats%Time_Fill = 0
+      stats%Time_Entry = 0
+      stats%Time_Entry_Traverse = 0
+      stats%Time_Entry_BF = 0
+      stats%Time_Entry_Comm = 0
+#ifdef HAVE_MPI
+      if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) 'NUMBER_MPI=', ptree%nproc
+#endif
+      threads_num = 1
+      CALL getenv("OMP_NUM_THREADS", strings)
+      strings = TRIM(strings)
+      if (LEN_TRIM(strings) > 0) then
+         read (strings, *) threads_num
+      endif
+      if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) 'OMP_NUM_THREADS=', threads_num
+#ifdef HAVE_OPENMP
+      call OMP_set_num_threads(threads_num)
+#endif
+      call init_random_seed()
+      if (ptree%MyID == Main_ID .and. option%verbosity >= 0) then
+         write (*, *) "BPACK_BUTTERFLY_SOLVER"
+         write (*, *) "   "
+         write (*, *) "User-supplied kernel, points clustered across the processes (distributed64):"
+         write (*, *) "    "
+         write (*, *) "Hierarchical format......"
+      endif
+
+      msh%Nunk = N
+      msh%distributed64 = .true.
+      msh%Nunk64 = N
+      call BPACK_Allocate_Format(bmat, option, Maxlevel)
+      Maxgroup = 2**(Maxlevel + 1) - 1
+      msh%Maxgroup = Maxgroup
+      allocate (msh%basis_group(Maxgroup))
+      call LogMemory(stats, SIZEOF(msh%basis_group)/1024.0d3)
+      if (ptree%MyID == Main_ID .and. option%verbosity >= 0) then
+         write (*, *) ''
+         write (*, *) 'Maxlevel_for_blocks:', Maxlevel
+         write (*, *) 'N_leaf:', int(msh%Nunk/(2**Maxlevel))
+         write (*, *) ''
+      endif
+      allocate (heads(Maxgroup), tails(Maxgroup))
+      call BPACK_Tree_Group_Ranges(N, Maxlevel, heads, tails)
+      do group = 1, Maxgroup
+         msh%basis_group(group)%head = heads(group)
+         msh%basis_group(group)%tail = tails(group)
+         if (Ndim > 0) then
+            allocate (msh%basis_group(group)%center(Ndim))
+            msh%basis_group(group)%center = centers((group - 1)*Ndim + 1:group*Ndim)
+            msh%basis_group(group)%radius = radii(group)
+         endif
+         msh%basis_group(group)%boundary(1:2) = boundaries(2*group - 1:2*group)
+      enddo
+      deallocate (heads, tails)
+
+      call BPACK_structuring(bmat, option, msh, ker, ptree, stats)
+      if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) "Hierarchical format finished"
+      if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) "    "
+
+      N_loc = max(0, msh%idxe - msh%idxs + 1)
+      msh%Ninternal_loc64 = N_loc
+      msh%idxs64 = msh%idxs
+      msh%idxe64 = msh%idxs + N_loc - 1
+
+      bmat_Cptr = c_loc(bmat)
+      option_Cptr = c_loc(option)
+      stats_Cptr = c_loc(stats)
+      msh_Cptr = c_loc(msh)
+      ker_Cptr = c_loc(ker)
+      ptree_Cptr = c_loc(ptree)
+   end subroutine C_BPACK_Construct_Init_Tree
+
+
 
    subroutine C_BPACK_Wrap_H2(bmat_Cptr, h2_ptr) bind(c, name="c_bpack_wrap_h2")
       use iso_c_binding
@@ -2118,6 +2260,60 @@ contains
       bmat%gpu = gpu_ptr
       if (associated(bmat%ho_bf)) bmat%ho_bf%gpu = gpu_ptr
    end subroutine C_BPACK_Set_Gpu
+
+!>**** C interface of reading the distributed64 state of a format 1, 2, 3 or 5 matrix (null if the matrix was made with c_bpack_construct_init)
+   subroutine C_BPACK_Get_Dist64(bmat_Cptr, dist64_ptr) bind(c, name="c_bpack_get_dist64")
+      use iso_c_binding
+      implicit none
+      type(c_ptr), value :: bmat_Cptr
+      type(c_ptr)        :: dist64_ptr
+      type(Bmatrix), pointer :: bmat
+      call c_f_pointer(bmat_Cptr, bmat)
+      dist64_ptr = bmat%dist64
+   end subroutine C_BPACK_Get_Dist64
+
+!>**** C interface of attaching the distributed64 state to a format 1, 2, 3 or 5 matrix (which then owns it, c_bpack_delete)
+   subroutine C_BPACK_Set_Dist64(bmat_Cptr, dist64_ptr) bind(c, name="c_bpack_set_dist64")
+      use iso_c_binding
+      implicit none
+      type(c_ptr), value :: bmat_Cptr
+      type(c_ptr), value :: dist64_ptr
+      type(Bmatrix), pointer :: bmat
+      call c_f_pointer(bmat_Cptr, bmat)
+      call assert(.not. c_associated(bmat%dist64), 'c_bpack_set_dist64: the matrix already has a distributed64 state')
+      bmat%dist64 = dist64_ptr
+   end subroutine C_BPACK_Set_Dist64
+
+!>**** C interface of the last step of the initialization of a distributed64 matrix of format 1, 2, 3 or 5,
+   !> after c_bpack_set_dist64 (collective): its mesh gets the state (msh%dist64), and with knn > 0 the
+   !> points' nearest neighbours are found across the ranks (FindKNNs_distributed64)
+   !> @param bmat_Cptr, option_Cptr, stats_Cptr, msh_Cptr, ker_Cptr, ptree_Cptr: as c_bpack_construct_init's
+   subroutine C_BPACK_Dist64_Attach(bmat_Cptr, option_Cptr, stats_Cptr, msh_Cptr, ker_Cptr, ptree_Cptr) bind(c, name="c_bpack_dist64_attach_fortran")
+      implicit none
+      type(c_ptr) :: bmat_Cptr
+      type(c_ptr) :: option_Cptr
+      type(c_ptr) :: stats_Cptr
+      type(c_ptr) :: msh_Cptr
+      type(c_ptr) :: ker_Cptr
+      type(c_ptr) :: ptree_Cptr
+      type(Hoption), pointer::option
+      type(Hstat), pointer::stats
+      type(mesh), pointer::msh
+      type(kernelquant), pointer::ker
+      type(Bmatrix), pointer::bmat
+      type(proctree), pointer::ptree
+
+      call c_f_pointer(bmat_Cptr, bmat)
+      call c_f_pointer(option_Cptr, option)
+      call c_f_pointer(stats_Cptr, stats)
+      call c_f_pointer(msh_Cptr, msh)
+      call c_f_pointer(ker_Cptr, ker)
+      call c_f_pointer(ptree_Cptr, ptree)
+      call BPACK_require(msh%distributed64 .and. c_associated(bmat%dist64), &
+                         'c_bpack_dist64_attach_fortran: not a distributed64 matrix')
+      msh%dist64 = bmat%dist64
+      if (option%knn > 0) call FindKNNs_distributed64(option, msh, ker, stats, ptree)
+   end subroutine C_BPACK_Dist64_Attach
 
 
    subroutine C_BPACK_Set_Mesh_H2(N, new2old, idxs, idxe, nproc, rank_idxs, rank_idxe, nmin_leaf, msh_Cptr) bind(c, name="c_bpack_set_mesh_h2")
@@ -2446,6 +2642,8 @@ contains
       type(mesh), pointer::msh
 
       call c_f_pointer(msh_Cptr, msh)
+      call BPACK_require(allocated(msh%new2old), 'c_bpack_new2old: a distributed64 matrix keeps no new2old '// &
+                         '(c_bpack_get_distributed_layout64 holds its ordering)')
       oldidx = msh%new2old(msh%idxs + newidx_loc - 1)
 
    end subroutine C_BPACK_New2Old
@@ -2463,6 +2661,8 @@ contains
       type(mesh), pointer::msh
 
       call c_f_pointer(msh_Cptr, msh)
+      call BPACK_require(allocated(msh%old2new), 'c_bpack_old2new: a distributed64 matrix keeps no old2new '// &
+                         '(c_bpack_get_distributed_layout64 holds its ordering)')
       newidx = msh%old2new(oldidx)
 
    end subroutine C_BPACK_Old2New
@@ -6026,6 +6226,10 @@ contains
          deallocate(bmat)
          bmat_Cptr = c_null_ptr
          return
+      end if
+      if (c_associated(bmat%dist64)) then
+         call c_bpack_dist64_delete(bmat%dist64)
+         bmat%dist64 = c_null_ptr
       end if
       call BPACK_delete(bmat)
       deallocate (bmat)

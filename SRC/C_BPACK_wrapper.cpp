@@ -1,6 +1,8 @@
 #include "BPACK_wrapper.h"
 #ifdef HAVE_MPI
 #include "butterfly_integration.hpp"
+#include "core/fortran_cluster64.hpp"
+#include "gpu_common/bpack_env.hpp"
 #include <mpi.h>
 #endif
 #include <algorithm>
@@ -18,6 +20,7 @@
 #include <cstring>
 #include <getopt.h>
 #include <iomanip>
+#include <sstream>
 #include <stdlib.h>
 #include <type_traits>
 #if defined(__GLIBC__)
@@ -393,6 +396,693 @@ static butterfly::ProgramOptions read_h2_program_options64(
   return result;
 }
 
+namespace {
+
+// A format 1, 2, 3 or 5 matrix made with c_bpack_construct_init_distributed64
+// (its Bmatrix%dist64).  The points are clustered across the ranks
+// (butterfly::cluster_fortran_tree: the Fortran's Cluster_partition, without
+// gathering them); each rank keeps only its range of the tree order: the
+// points' global ids and coordinates, in a table the other ranks read through
+// an MPI window (passive target, locked for the matrix's life).  The Fortran
+// keeps no coordinates, new2old or old2new (msh%distributed64): its block
+// requests name tree indices, which the block adapter below turns into ids
+// and points (its own, or fetched from their ranks) for the application's
+// 64-bit callback (whose context is this object).  The layout is between the
+// caller's input ownership and the ranks' ranges of the tree order.
+struct FortranDistributed64 {
+  butterfly::DistributedLayout64 layout;
+  int dimension = 0;
+  int stride = 1;                       // a table record: the id, then the coordinates
+  double* table = nullptr;              // this rank's range, in tree order: the window's memory
+  std::vector<int64_t> starts, ends;    // every rank's range (start > end: none)
+  std::vector<int> by_start;            // the ranks with indices, by their first
+  MPI_Win window = MPI_WIN_NULL;        // (its MPI_Win_free frees the table)
+  c_bpack_func_zmn64 entry = nullptr;
+  c_bpack_func_zmn_block64 block = nullptr;
+  C2Fptr user = nullptr;
+  // the block adapter's work since the last report (BPACK_TRACE=phase; the
+  // adapter is called from serial code)
+  struct AdapterStats {
+    int64_t calls = 0, fetching_calls = 0, gets = 0, points = 0, remote_points = 0, fetched_points = 0;
+    double fetch_seconds = 0, callback_seconds = 0, seconds = 0;
+  };
+  mutable AdapterStats stats;
+  // the GPU HODLR construction's point fetches since the last report
+  // (c_bpack_dist64_fetch_points: one a batch of its evaluations)
+  struct PointStats {
+    int64_t calls = 0, points = 0, largest = 0, remote_points = 0, gets = 0;
+    double seconds = 0;
+  };
+  mutable PointStats point_stats;
+  // with knn > 0: every point's k nearest neighbours (tree indices, 0 past
+  // the last), this rank's range in tree order, in memory a second window
+  // allocates (FindKNNs_distributed64, c_bpack_dist64_set_knn), read by the
+  // construction's knn steps (c_bpack_dist64_fetch_knn: from serial code)
+  int knn = 0;
+  int* knn_table = nullptr;
+  MPI_Win knn_window = MPI_WIN_NULL;
+  struct KnnStats {
+    int64_t calls = 0, fetching_calls = 0, rows = 0, remote_rows = 0, fetched_rows = 0, gets = 0;
+    double seconds = 0;
+  };
+  mutable KnnStats knn_stats;
+
+  FortranDistributed64() = default;
+  FortranDistributed64(const FortranDistributed64&) = delete;
+  FortranDistributed64& operator=(const FortranDistributed64&) = delete;
+  // (MPI_Win_free is collective: c_bpack_delete of such a matrix is called by
+  // all its ranks)
+  ~FortranDistributed64() {
+    int finalized = 0;
+    MPI_Finalized(&finalized);
+    if (finalized) return;
+    if (knn_window != MPI_WIN_NULL) {
+      MPI_Win_unlock_all(knn_window);
+      MPI_Win_free(&knn_window);
+    }
+    if (window != MPI_WIN_NULL) {
+      MPI_Win_unlock_all(window);
+      MPI_Win_free(&window);
+    }
+  }
+
+  int owner(int64_t t) const {
+    auto it = std::upper_bound(by_start.begin(), by_start.end(), t,
+                               [&](int64_t value, int p) { return value < starts[static_cast<size_t>(p)]; });
+    return *(it - 1);
+  }
+  bool local(int64_t t) const { return t >= starts[layout.rank] && t <= ends[layout.rank]; }
+};
+
+// The records of tree indices first .. first + count - 1 (1-based), all of
+// rank `owner`'s range, into dst: MPI_Gets of plain doubles (each at most
+// INT_MAX doubles), completed by the caller's MPI_Win_flush_all; returns
+// their number
+int64_t get_records(const FortranDistributed64& d, int owner, int64_t first, int64_t count, double* dst) {
+  const int64_t max_records = std::numeric_limits<int>::max() / d.stride;
+  int64_t gets = 0;
+  while (count > 0) {
+    const int64_t take = std::min(count, max_records);
+    const int doubles = static_cast<int>(take * d.stride);
+    const MPI_Aint displacement =
+        static_cast<MPI_Aint>((first - d.starts[static_cast<size_t>(owner)]) * d.stride);
+    MPI_Get(dst, doubles, MPI_DOUBLE, owner, displacement, doubles, MPI_DOUBLE, d.window);
+    dst += take * d.stride;
+    first += take;
+    count -= take;
+    ++gets;
+  }
+  return gets;
+}
+
+// get_records for the knn lists' window: the lists (knn ints each) of tree
+// indices first .. first + count - 1, all of rank `owner`'s range
+int64_t get_knn_records(const FortranDistributed64& d, int owner, int64_t first, int64_t count, int* dst) {
+  const int64_t max_records = std::numeric_limits<int>::max() / d.knn;
+  int64_t gets = 0;
+  while (count > 0) {
+    const int64_t take = std::min(count, max_records);
+    const int ints = static_cast<int>(take * d.knn);
+    const MPI_Aint displacement =
+        static_cast<MPI_Aint>((first - d.starts[static_cast<size_t>(owner)]) * d.knn);
+    MPI_Get(dst, ints, MPI_INT, owner, displacement, ints, MPI_INT, d.knn_window);
+    dst += take * d.knn;
+    first += take;
+    count -= take;
+    ++gets;
+  }
+  return gets;
+}
+
+bool fortran_distributed64_format(int format) {
+  return format == 1 || format == 2 || format == 3 || format == 5;
+}
+
+FortranDistributed64* fortran_distributed64(F2Cptr* bmat) {
+  if (bmat == nullptr || *bmat == nullptr) return nullptr;
+  void* raw = nullptr;
+  c_bpack_get_dist64(*bmat, &raw);
+  return static_cast<FortranDistributed64*>(raw);
+}
+
+// The adapters run under Fortran frames: a failure there is fatal (an
+// exception would not unwind through them).
+[[noreturn]] void dist64_callback_failed(const char* who, const char* what) {
+  std::cerr << who << ": " << what << std::endl;
+  std::cerr.flush();
+  MPI_Abort(MPI_COMM_WORLD, 1);
+  std::abort();
+}
+
+// The Fortran's entry callback: never called (elem_extract 0 is refused; the
+// Fortran's entry paths refuse a distributed64 mesh too).
+void dist64_entry_adapter(int* m, int* n, C_DT* value, C2Fptr context) {
+  (void)m;
+  (void)n;
+  (void)value;
+  (void)context;
+  dist64_callback_failed("c_bpack_construct_element_compute_distributed64",
+                         "an entry requested one at a time; formats 1, 2, 3 and 5 take them by blocks "
+                         "(elem_extract 1 or 2)");
+}
+
+// The Fortran's block callback (element_Zmn_blocklist_user, the same form as
+// c_bpack_construct_element_compute's): ninter blocks, block n's rows and
+// columns the next rowidx[n] and colidx[n] tree indices (1-based) of allrows
+// and allcols, laid out block-cyclically (blocks of 32 = nbslpk,
+// BPACK_defs.f90) over the process grid of its group pgidx[n] (0-based; pmaps
+// holds npmap rows of nprow, npcol and first rank, column major; Gridinfo_2D
+// numbers the grid column major).  This rank fills its part of every block
+// whose grid it is in, one part after another in alldat_loc, each column
+// major: one call of the 64-bit callback per part.  The points of the parts'
+// rows and columns outside this rank's range are fetched first, one MPI_Get
+// of plain doubles per span of nearby indices (see the table's window in
+// fortran_construct_init_distributed64; the callback is called from serial
+// code).
+void dist64_block_adapter(int* ninter, int* nallrows, int* nallcols,
+                          int64_t* nalldat_loc, int* allrows, int* allcols,
+                          C_DT* alldat_loc, int* rowidx, int* colidx,
+                          int* pgidx, int* npmap, int* pmaps,
+                          C2Fptr context) {
+  (void)nallrows;
+  (void)nallcols;
+  const auto* d = static_cast<const FortranDistributed64*>(context);
+  const double t_begin = MPI_Wtime();
+  constexpr int kBlockCyclic = 32;  // nbslpk
+  const int groups = *npmap;
+  const int64_t n_global = d->layout.global_size;
+  // this rank's parts: their rows and columns (tree indices)
+  struct Part {
+    int64_t row_begin, column_begin, rows, columns;
+  };
+  std::vector<Part> parts;
+  std::vector<int64_t> part_rows, part_columns, remote;
+  {
+    int64_t row_offset = 0, column_offset = 0;
+    for (int n = 0; n < *ninter; ++n) {
+      const int group = pgidx[n];
+      const int nprow = pmaps[group];
+      const int npcol = pmaps[groups + group];
+      const int me = d->layout.rank - pmaps[2 * groups + group];
+      const int nr = rowidx[n], nc = colidx[n];
+      if (me >= 0 && me < nprow * npcol) {
+        const int myrow = me % nprow, mycol = me / nprow;
+        Part part{static_cast<int64_t>(part_rows.size()), static_cast<int64_t>(part_columns.size()), 0, 0};
+        for (int i = 0; i < nr; ++i) {
+          if ((i / kBlockCyclic) % nprow == myrow) part_rows.push_back(allrows[row_offset + i]);
+        }
+        for (int j = 0; j < nc; ++j) {
+          if ((j / kBlockCyclic) % npcol == mycol) part_columns.push_back(allcols[column_offset + j]);
+        }
+        part.rows = static_cast<int64_t>(part_rows.size()) - part.row_begin;
+        part.columns = static_cast<int64_t>(part_columns.size()) - part.column_begin;
+        parts.push_back(part);
+      }
+      row_offset += nr;
+      column_offset += nc;
+    }
+  }
+  for (const std::vector<int64_t>* list : {&part_rows, &part_columns}) {
+    for (int64_t t : *list) {
+      if (t < 1 || t > n_global) {
+        dist64_callback_failed("c_bpack_construct_element_compute_distributed64",
+                               "a block row or column outside [1, N_global]");
+      }
+      if (!d->local(t)) remote.push_back(t);
+    }
+  }
+  std::sort(remote.begin(), remote.end());
+  remote.erase(std::unique(remote.begin(), remote.end()), remote.end());
+  ++d->stats.calls;
+  d->stats.points += static_cast<int64_t>(part_rows.size() + part_columns.size());
+  d->stats.remote_points += static_cast<int64_t>(remote.size());
+  // the remote points: one MPI_Get per span of one rank's records, a span
+  // joining the runs of consecutive indices at most kGap apart (the records
+  // between them come along unused: at most kGap - 1 a remote point, so the
+  // fetched buffer is at most kGap times the remote points).  The count of
+  // gets matters more than their bytes: with MPICH_GPU_SUPPORT_ENABLED=1 a get
+  // costs ~10 us whatever its size (BLR at 4 ranks: 286k gets of ~6 points,
+  // 2.9 s a rank, against 0.03 s with GPU support off; 2026-12-01).
+  constexpr int64_t kGap = 8;
+  std::vector<double> fetched;
+  std::vector<size_t> where(remote.size());  // remote[k]'s record in fetched
+  const double t_fetch = MPI_Wtime();
+  if (!remote.empty()) {
+    ++d->stats.fetching_calls;
+    struct Span {
+      int owner;
+      int64_t first, count;
+      size_t offset;
+    };
+    std::vector<Span> spans;
+    size_t records = 0, at = 0;
+    while (at < remote.size()) {
+      const int owner = d->owner(remote[at]);
+      const int64_t last = d->ends[static_cast<size_t>(owner)];
+      const int64_t first = remote[at];
+      size_t end = at + 1;
+      while (end < remote.size() && remote[end] <= last && remote[end] - remote[end - 1] <= kGap) ++end;
+      const int64_t count = remote[end - 1] - first + 1;
+      for (size_t k = at; k < end; ++k) where[k] = records + static_cast<size_t>(remote[k] - first);
+      spans.push_back(Span{owner, first, count, records});
+      records += static_cast<size_t>(count);
+      at = end;
+    }
+    fetched.resize(records * static_cast<size_t>(d->stride));
+    for (const Span& span : spans) {
+      d->stats.gets += get_records(*d, span.owner, span.first, span.count,
+                                   fetched.data() + span.offset * static_cast<size_t>(d->stride));
+    }
+    MPI_Win_flush_all(d->window);
+    d->stats.fetched_points += static_cast<int64_t>(records);
+  }
+  d->stats.fetch_seconds += MPI_Wtime() - t_fetch;
+  auto point = [&](int64_t t) -> const double* {
+    if (d->local(t)) return d->table + (t - d->starts[d->layout.rank]) * d->stride;
+    const size_t k = static_cast<size_t>(std::lower_bound(remote.begin(), remote.end(), t) - remote.begin());
+    return fetched.data() + where[k] * static_cast<size_t>(d->stride);
+  };
+  // one call of the 64-bit callback per part
+  std::vector<int64_t> rows, columns;
+  std::vector<double> row_points, column_points;
+  int64_t value_offset = 0;
+  for (const Part& part : parts) {
+    const int64_t lr = part.rows, lc = part.columns;
+    if (lr > 0 && lc > 0) {
+      if (value_offset + lr * lc > *nalldat_loc) {
+        dist64_callback_failed("c_bpack_construct_element_compute_distributed64",
+                               "the blocks' parts exceed the local data the Fortran gave");
+      }
+      rows.resize(static_cast<size_t>(lr));
+      columns.resize(static_cast<size_t>(lc));
+      row_points.resize(static_cast<size_t>(lr) * d->dimension);
+      column_points.resize(static_cast<size_t>(lc) * d->dimension);
+      for (int64_t i = 0; i < lr; ++i) {
+        const double* p = point(part_rows[static_cast<size_t>(part.row_begin + i)]);
+        rows[static_cast<size_t>(i)] = static_cast<int64_t>(p[0]);
+        std::copy_n(p + 1, d->dimension, row_points.data() + i * d->dimension);
+      }
+      for (int64_t j = 0; j < lc; ++j) {
+        const double* p = point(part_columns[static_cast<size_t>(part.column_begin + j)]);
+        columns[static_cast<size_t>(j)] = static_cast<int64_t>(p[0]);
+        std::copy_n(p + 1, d->dimension, column_points.data() + j * d->dimension);
+      }
+      const double t_callback = MPI_Wtime();
+      try {
+        d->block(&lr, &lc, rows.data(), columns.data(), row_points.data(),
+                 column_points.data(), &d->dimension, alldat_loc + value_offset,
+                 &lr, d->user);
+      } catch (const std::exception& e) {
+        dist64_callback_failed("the distributed64 block callback", e.what());
+      }
+      d->stats.callback_seconds += MPI_Wtime() - t_callback;
+    }
+    value_offset += lr * lc;
+  }
+  d->stats.seconds += MPI_Wtime() - t_begin;
+}
+
+// BPACK_TRACE=phase: the block adapter's work since the last report, min,
+// mean and max over the ranks (collective over the layout's communicator)
+void report_adapter_stats(const FortranDistributed64& d, const char* when) {
+  const FortranDistributed64::AdapterStats& s = d.stats;
+  constexpr int kStats = 9;
+  const double local[kStats] = {static_cast<double>(s.calls), static_cast<double>(s.fetching_calls),
+                                static_cast<double>(s.gets), static_cast<double>(s.points),
+                                static_cast<double>(s.remote_points), static_cast<double>(s.fetched_points),
+                                s.fetch_seconds, s.callback_seconds, s.seconds};
+  double lo[kStats], sum[kStats], hi[kStats];
+  MPI_Reduce(local, lo, kStats, MPI_DOUBLE, MPI_MIN, 0, d.layout.comm);
+  MPI_Reduce(local, sum, kStats, MPI_DOUBLE, MPI_SUM, 0, d.layout.comm);
+  MPI_Reduce(local, hi, kStats, MPI_DOUBLE, MPI_MAX, 0, d.layout.comm);
+  if (d.layout.rank == 0) {
+    static const char* names[kStats] = {"calls", "calls fetching", "gets", "points", "remote points",
+                                        "fetched points", "fetch s", "callback s", "adapter s"};
+    std::ostringstream out;
+    out << "[dist64 adapter] " << when << " (min / mean / max over " << d.layout.size << " ranks):";
+    for (int k = 0; k < kStats; ++k) {
+      out << (k ? "; " : " ") << names[k] << " " << std::setprecision(4) << lo[k] << " / "
+          << sum[k] / d.layout.size << " / " << hi[k];
+    }
+    std::cout << out.str() << std::endl;
+  }
+  d.stats = FortranDistributed64::AdapterStats{};
+  // ... and the GPU HODLR construction's point fetches, when it made any
+  const FortranDistributed64::PointStats& q = d.point_stats;
+  constexpr int kPoint = 6;
+  const double mine[kPoint] = {static_cast<double>(q.calls), static_cast<double>(q.points),
+                               static_cast<double>(q.largest), static_cast<double>(q.remote_points),
+                               static_cast<double>(q.gets), q.seconds};
+  double plo[kPoint], psum[kPoint], phi[kPoint];
+  MPI_Reduce(mine, plo, kPoint, MPI_DOUBLE, MPI_MIN, 0, d.layout.comm);
+  MPI_Reduce(mine, psum, kPoint, MPI_DOUBLE, MPI_SUM, 0, d.layout.comm);
+  MPI_Reduce(mine, phi, kPoint, MPI_DOUBLE, MPI_MAX, 0, d.layout.comm);
+  if (d.layout.rank == 0 && phi[0] > 0) {
+    static const char* names[kPoint] = {"fetches", "points", "largest fetch", "remote points", "gets", "fetch s"};
+    std::ostringstream out;
+    out << "[dist64 gpu points] " << when << " (min / mean / max over " << d.layout.size << " ranks):";
+    for (int k = 0; k < kPoint; ++k) {
+      out << (k ? "; " : " ") << names[k] << " " << std::setprecision(4) << plo[k] << " / "
+          << psum[k] / d.layout.size << " / " << phi[k];
+    }
+    std::cout << out.str() << std::endl;
+  }
+  d.point_stats = FortranDistributed64::PointStats{};
+  // ... and the knn steps' list fetches, when the matrix has lists
+  if (d.knn > 0) {
+    const FortranDistributed64::KnnStats& k = d.knn_stats;
+    constexpr int kKnn = 7;
+    const double kmine[kKnn] = {static_cast<double>(k.calls), static_cast<double>(k.fetching_calls),
+                                static_cast<double>(k.rows), static_cast<double>(k.remote_rows),
+                                static_cast<double>(k.fetched_rows), static_cast<double>(k.gets), k.seconds};
+    double klo[kKnn], ksum[kKnn], khi[kKnn];
+    MPI_Reduce(kmine, klo, kKnn, MPI_DOUBLE, MPI_MIN, 0, d.layout.comm);
+    MPI_Reduce(kmine, ksum, kKnn, MPI_DOUBLE, MPI_SUM, 0, d.layout.comm);
+    MPI_Reduce(kmine, khi, kKnn, MPI_DOUBLE, MPI_MAX, 0, d.layout.comm);
+    if (d.layout.rank == 0) {
+      static const char* names[kKnn] = {"fetches", "fetches with gets", "rows", "remote rows",
+                                        "fetched rows", "gets", "fetch s"};
+      std::ostringstream out;
+      out << "[dist64 knn] " << when << " (min / mean / max over " << d.layout.size << " ranks):";
+      for (int c = 0; c < kKnn; ++c) {
+        out << (c ? "; " : " ") << names[c] << " " << std::setprecision(4) << klo[c] << " / "
+            << ksum[c] / d.layout.size << " / " << khi[c];
+      }
+      std::cout << out.str() << std::endl;
+    }
+    d.knn_stats = FortranDistributed64::KnnStats{};
+  }
+}
+
+std::vector<int> prefix_offsets(const std::vector<int>& counts, const char* caller) {
+  std::vector<int> offsets(counts.size(), 0);
+  int64_t total = 0;
+  for (size_t p = 0; p < counts.size(); ++p) {
+    offsets[p] = static_cast<int>(total);
+    total += counts[p];
+    if (total > std::numeric_limits<int>::max()) {
+      throw std::overflow_error(std::string(caller) + ": an MPI displacement exceeds INT_MAX");
+    }
+  }
+  return offsets;
+}
+
+int integer_option(F2Cptr* option, const char* name) {
+  double value = 0.0;
+  c_bpack_getoption(option, name, &value);
+  return static_cast<int>(std::llround(value));
+}
+
+// c_bpack_construct_init_distributed64 for formats 1, 2, 3 and 5 (see
+// BPACK_wrapper.h): the tree's plan from the Fortran (its depth and the
+// ranks' ranges, which do not depend on the points), the points clustered
+// across the ranks onto those ranges, the Fortran's matrix from the tree,
+// then the window over each rank's points and the layout.
+void fortran_construct_init_distributed64(
+    MPI_Comm comm, int64_t N_global, int64_t N_input_local, int Ndim,
+    const int64_t* input_global_ids, const double* input_locations,
+    int64_t* N_internal_local, F2Cptr* bmat, F2Cptr* option, F2Cptr* stats,
+    F2Cptr* msh, F2Cptr* ker, F2Cptr* ptree) {
+  const char* caller = "c_bpack_construct_init_distributed64";
+  if (N_global > std::numeric_limits<int>::max()) {
+    throw std::invalid_argument(
+        std::string(caller) + ": formats 1, 2, 3 and 5 need N_global < 2^31");
+  }
+  if (Ndim < 1) {
+    throw std::invalid_argument(std::string(caller) + ": Ndim must be positive");
+  }
+  if (N_input_local > N_global) {
+    throw std::invalid_argument(std::string(caller) + ": N_input_local exceeds N_global");
+  }
+  if (N_input_local > 0 && (input_global_ids == nullptr || input_locations == nullptr)) {
+    throw std::invalid_argument(std::string(caller) + ": null local point data");
+  }
+  const int nogeo = integer_option(option, "nogeo");
+  const int xyzsort = integer_option(option, "xyzsort");
+  if (nogeo != 0 && nogeo != 1) {
+    throw std::invalid_argument(
+        std::string(caller) + ": formats 1, 2, 3 and 5 need nogeo 0 (cluster the "
+        "points) or 1 (no geometry); this API takes no distance callback or knn lists");
+  }
+  if (xyzsort != 0 && xyzsort != 1 && xyzsort != 2) {
+    throw std::invalid_argument(
+        std::string(caller) + ": formats 1, 2, 3 and 5 cluster with xyzsort 0 (natural), "
+        "1 (CKD) or 2 (TM)");
+  }
+  if (nogeo == 1 && xyzsort != 0) {
+    throw std::invalid_argument(
+        std::string(caller) + ": nogeo 1 (no geometry) clusters only in the natural "
+        "order (xyzsort 0), as c_bpack_construct_init");
+  }
+  const int elem_extract = integer_option(option, "elem_extract");
+  if (elem_extract != 1 && elem_extract != 2) {
+    throw std::invalid_argument(
+        std::string(caller) + ": formats 1, 2, 3 and 5 take their entries by blocks "
+        "here: set elem_extract 1 or 2 (and give the block callback)");
+  }
+  if (integer_option(option, "knn") < 0) {
+    throw std::invalid_argument(std::string(caller) + ": knn must not be negative");
+  }
+  if (nogeo == 1 && integer_option(option, "knn") > 0) {
+    // (as Cluster_partition does for c_bpack_construct_init)
+    int me = 0;
+    MPI_Comm_rank(comm, &me);
+    if (me == 0 && integer_option(option, "verbosity") >= 0) {
+      std::cout << " no geometrical information or distance function provided, force option%knn to be 0"
+                << std::endl;
+    }
+    c_bpack_set_I_option(option, "knn", 0);
+  }
+  // the Fortran reaches the kernel only through the C adapters above (with
+  // cpp 0 it would call its own, unset, Fortran procedure pointers)
+  c_bpack_set_I_option(option, "cpp", 1);
+  int rank = 0, size = 1;
+  MPI_Comm_rank(comm, &rank);
+  MPI_Comm_size(comm, &size);
+  int64_t total = N_input_local;
+  MPI_Allreduce(MPI_IN_PLACE, &total, 1, MPI_INT64_T, MPI_SUM, comm);
+  if (total != N_global) {
+    throw std::invalid_argument(
+        std::string(caller) + ": the sum of the local counts does not equal N_global");
+  }
+
+  // the plan: the tree's depth and every rank's range of the tree order
+  int n = static_cast<int>(N_global), maxlevel = 0;
+  std::vector<int> ranges(static_cast<size_t>(2 * size));
+  c_bpack_tree_plan_fortran(&n, &maxlevel, ranges.data(), option, ptree);
+  if (xyzsort == 1 && integer_option(option, "format") == 1 &&
+      integer_option(option, "lnoBP") < maxlevel) {
+    throw std::invalid_argument(
+        std::string(caller) + ": CKD (xyzsort 1) with B+ layers (lnoBP below the tree's "
+        "depth) needs the coordinates in the structuring: not supported here");
+  }
+  butterfly::FortranClusterInput in;
+  in.comm = comm;
+  in.n = N_global;
+  in.dimension = nogeo == 0 ? Ndim : 0;
+  in.sort = xyzsort;
+  in.maxlevel = maxlevel;
+  in.starts.resize(static_cast<size_t>(size));
+  in.ends.resize(static_cast<size_t>(size));
+  for (int p = 0; p < size; ++p) {
+    in.starts[static_cast<size_t>(p)] = ranges[static_cast<size_t>(2 * p)];
+    in.ends[static_cast<size_t>(p)] = ranges[static_cast<size_t>(2 * p + 1)];
+  }
+  in.input_count = N_input_local;
+  in.input_ids = input_global_ids;
+  in.input_coordinates = input_locations;
+  butterfly::FortranClusterResult tree = butterfly::cluster_fortran_tree(in);
+
+  // the Fortran's matrix from the tree
+  int ndim_tree = in.dimension, nloc = 0;
+  std::vector<double> centers = std::move(tree.centers), radii = std::move(tree.radii);
+  if (centers.empty()) centers.assign(1, 0.0);
+  if (radii.empty()) radii.assign(1, 0.0);
+  c_bpack_construct_init_tree_fortran(&n, &ndim_tree, &maxlevel, centers.data(), radii.data(),
+                                      tree.boundaries.data(), &nloc, bmat, option, stats, msh, ker, ptree);
+  std::vector<double>().swap(centers);
+  std::vector<double>().swap(radii);
+  {
+    int idxs = 0, nlocal = 0, nglobal = 0;
+    c_bpack_localindices(msh, &idxs, &nlocal, &nglobal);
+    const int64_t start = in.starts[static_cast<size_t>(rank)], end = in.ends[static_cast<size_t>(rank)];
+    const int64_t planned = std::max<int64_t>(0, end - start + 1);
+    if (std::max(nlocal, 0) != planned || (planned > 0 && idxs != start) || nglobal != n ||
+        static_cast<int64_t>(tree.ids.size()) != planned) {
+      throw std::runtime_error(
+          std::string(caller) + ": the format's range of this rank differs from the tree's plan");
+    }
+  }
+
+  auto state = std::make_unique<FortranDistributed64>();
+  state->dimension = Ndim;
+  state->stride = 1 + Ndim;
+  state->starts = in.starts;
+  state->ends = in.ends;
+  for (int p = 0; p < size; ++p) {
+    if (state->starts[static_cast<size_t>(p)] <= state->ends[static_cast<size_t>(p)]) state->by_start.push_back(p);
+  }
+  std::sort(state->by_start.begin(), state->by_start.end(), [&](int a, int b) {
+    return state->starts[static_cast<size_t>(a)] < state->starts[static_cast<size_t>(b)];
+  });
+  const int64_t nlocal = static_cast<int64_t>(tree.ids.size());
+  const int64_t idxs = state->starts[static_cast<size_t>(rank)];
+
+  std::vector<double> coordinates = std::move(tree.coordinates);
+
+  // the layout: each input point's owner and tree index, sent back to it
+  butterfly::DistributedLayout64& layout = state->layout;
+  layout.comm = comm;
+  layout.rank = rank;
+  layout.size = size;
+  layout.dimension = Ndim;
+  layout.global_size = N_global;
+  layout.input_local_size = N_input_local;
+  layout.internal_local_size = nlocal;
+  layout.internal_global_start = idxs;  // (the Fortran's msh%idxs, as c_bpack_localindices gives it)
+  layout.input_global_ids.assign(input_global_ids, input_global_ids + N_input_local);
+  layout.internal_global_ids = tree.ids;
+  const int local = static_cast<int>(N_input_local);
+  {
+    // to each input owner: (its input index, the tree index) of its points here
+    std::vector<int> back_counts(static_cast<size_t>(size), 0), from_counts(static_cast<size_t>(size), 0);
+    for (int64_t k = 0; k < nlocal; ++k) ++back_counts[static_cast<size_t>(tree.origin_rank[static_cast<size_t>(k)])];
+    MPI_Alltoall(back_counts.data(), 1, MPI_INT, from_counts.data(), 1, MPI_INT, comm);
+    const std::vector<int> back_displs = prefix_offsets(back_counts, caller);
+    const std::vector<int> from_displs = prefix_offsets(from_counts, caller);
+    std::vector<int64_t> back(static_cast<size_t>(2 * nlocal));
+    std::vector<int> fill = back_displs;
+    for (int64_t k = 0; k < nlocal; ++k) {
+      const int slot = fill[static_cast<size_t>(tree.origin_rank[static_cast<size_t>(k)])]++;
+      back[static_cast<size_t>(2 * slot)] = tree.origin_index[static_cast<size_t>(k)];
+      back[static_cast<size_t>(2 * slot + 1)] = idxs + k;
+    }
+    MPI_Datatype pair;
+    MPI_Type_contiguous(2, MPI_INT64_T, &pair);
+    MPI_Type_commit(&pair);
+    std::vector<int64_t> from(static_cast<size_t>(2 * local));
+    MPI_Alltoallv(back.data(), back_counts.data(), back_displs.data(), pair, from.data(),
+                  from_counts.data(), from_displs.data(), pair, comm);
+    MPI_Type_free(&pair);
+    layout.input_internal_owner.assign(static_cast<size_t>(local), -1);
+    layout.input_internal_global_index.assign(static_cast<size_t>(local), 0);
+    for (int p = 0; p < size; ++p) {
+      for (int q = 0; q < from_counts[static_cast<size_t>(p)]; ++q) {
+        const size_t r = static_cast<size_t>(from_displs[static_cast<size_t>(p)] + q);
+        const int64_t k = from[2 * r];
+        if (k < 0 || k >= local || layout.input_internal_owner[static_cast<size_t>(k)] != -1) {
+          throw std::runtime_error(std::string(caller) + ": the clustering lost track of a point");
+        }
+        layout.input_internal_owner[static_cast<size_t>(k)] = p;
+        layout.input_internal_global_index[static_cast<size_t>(k)] = from[2 * r + 1];
+      }
+    }
+  }
+  layout.forward_send_counts.assign(static_cast<size_t>(size), 0);
+  for (int k = 0; k < local; ++k) {
+    ++layout.forward_send_counts[static_cast<size_t>(layout.input_internal_owner[static_cast<size_t>(k)])];
+  }
+  layout.forward_send_displacements = prefix_offsets(layout.forward_send_counts, caller);
+  layout.forward_send_input_slots.resize(static_cast<size_t>(local));
+  std::vector<int64_t> send_index(static_cast<size_t>(local));
+  {
+    std::vector<int> fill = layout.forward_send_displacements;
+    for (int k = 0; k < local; ++k) {
+      const int slot = fill[static_cast<size_t>(layout.input_internal_owner[static_cast<size_t>(k)])]++;
+      layout.forward_send_input_slots[static_cast<size_t>(slot)] = k;
+      send_index[static_cast<size_t>(slot)] = layout.input_internal_global_index[static_cast<size_t>(k)];
+    }
+  }
+  layout.forward_recv_counts.assign(static_cast<size_t>(size), 0);
+  MPI_Alltoall(layout.forward_send_counts.data(), 1, MPI_INT,
+               layout.forward_recv_counts.data(), 1, MPI_INT, comm);
+  layout.forward_recv_displacements = prefix_offsets(layout.forward_recv_counts, caller);
+  int64_t received = 0;
+  for (int c : layout.forward_recv_counts) received += c;
+  if (received != nlocal) {
+    throw std::runtime_error(std::string(caller) + ": the redistribution plan does not fill the local rows");
+  }
+  std::vector<int64_t> recv_index(static_cast<size_t>(received));
+  MPI_Alltoallv(send_index.data(), layout.forward_send_counts.data(),
+                layout.forward_send_displacements.data(), MPI_INT64_T, recv_index.data(),
+                layout.forward_recv_counts.data(), layout.forward_recv_displacements.data(),
+                MPI_INT64_T, comm);
+  layout.forward_recv_internal_slots.resize(static_cast<size_t>(received));
+  for (int64_t k = 0; k < received; ++k) {
+    const int64_t slot = recv_index[static_cast<size_t>(k)] - idxs;
+    if (slot < 0 || slot >= nlocal) {
+      throw std::runtime_error(std::string(caller) + ": a point arrived at a rank that does not own it");
+    }
+    layout.forward_recv_internal_slots[static_cast<size_t>(k)] = slot;
+  }
+  if (in.dimension == 0) {
+    // without geometry (nogeo 1) the clustering carried no coordinates; the
+    // callbacks still get them: from their input owners, by the layout
+    coordinates.assign(static_cast<size_t>(nlocal) * Ndim, 0.0);
+    for (int d = 0; d < Ndim; ++d) {
+      std::vector<double> column(static_cast<size_t>(local)), internal(static_cast<size_t>(nlocal));
+      for (int k = 0; k < local; ++k) column[static_cast<size_t>(k)] = input_locations[static_cast<size_t>(k) * Ndim + d];
+      layout.input_to_internal(column.data(), internal.data(), 1);
+      for (int64_t k = 0; k < nlocal; ++k) coordinates[static_cast<size_t>(k) * Ndim + d] = internal[static_cast<size_t>(k)];
+    }
+  }
+
+  // the table of this rank's points, in memory the window allocates.  The
+  // block adapter reads other ranks' tables while they compute; Cray MPICH
+  // (Perlmutter, 2026-12-01) serves an MPI_Get of plain doubles from
+  // MPI_Win_allocate's memory without the owner, on its node and off it, but
+  // a get from MPI_Win_create's memory, or with a derived target type, waits
+  // until the owner next calls MPI (a 20 ms computation between the owners'
+  // MPI calls: 0.1 against 11-20 ms a fetch; HODLR construction at 64 ranks:
+  // 18 s of fetching a rank).
+  MPI_Win_allocate(static_cast<MPI_Aint>(nlocal * state->stride * sizeof(double)),
+                   static_cast<int>(sizeof(double)), MPI_INFO_NULL, comm, &state->table, &state->window);
+  MPI_Win_lock_all(MPI_MODE_NOCHECK, state->window);
+  for (int64_t k = 0; k < nlocal; ++k) {
+    double* r = state->table + k * state->stride;
+    r[0] = static_cast<double>(tree.ids[static_cast<size_t>(k)]);
+    std::copy_n(coordinates.data() + k * Ndim, Ndim, r + 1);
+  }
+  std::vector<double>().swap(coordinates);
+  MPI_Win_sync(state->window);
+  MPI_Barrier(comm);  // every table is written before any rank reads one
+
+  *N_internal_local = nlocal;
+  c_bpack_set_dist64(*bmat, state.release());
+  // the mesh's reference to the state, and with knn > 0 the points' nearest
+  // neighbours (FindKNNs_distributed64: collective)
+  c_bpack_dist64_attach_fortran(bmat, option, stats, msh, ker, ptree);
+}
+
+// `ncol` columns of a format 1, 2, 3 or 5 distributed64 matrix's vectors
+// from the caller's input ownership (`nloc` rows, its input-local size) to
+// the tree's local rows (their count returned), and back.
+template<typename DataType>
+int dist64_values_to_internal(const butterfly::DistributedLayout64& layout,
+                              const DataType* values, int nloc, int ncol,
+                              std::vector<DataType>& internal, const char* caller) {
+  if (layout.input_local_size != nloc) {
+    throw std::invalid_argument(std::string(caller) +
+      " (distributed64): the local row count must equal the input-local size");
+  }
+  if (ncol <= 0) {
+    throw std::invalid_argument(std::string(caller) + " (distributed64): the column count must be positive");
+  }
+  const int internal_nloc = static_cast<int>(layout.internal_local_size);
+  internal.assign(static_cast<size_t>(internal_nloc) * static_cast<size_t>(ncol), DataType{});
+  layout.input_to_internal(values, internal.data(), ncol);
+  return internal_nloc;
+}
+
+template<typename DataType>
+void dist64_values_from_internal(const butterfly::DistributedLayout64& layout,
+                                 const std::vector<DataType>& internal, DataType* values,
+                                 int ncol) {
+  layout.internal_to_input(internal.data(), values, ncol);
+}
+
+}  // namespace
+
 template<typename H2Data>
 static butterfly::H2<double, H2Data>* get_h2_solver(F2Cptr* bmat,
                                                     const char* caller) {
@@ -409,9 +1099,21 @@ static butterfly::H2<double, H2Data>* get_h2_solver(F2Cptr* bmat,
   return static_cast<butterfly::H2<double, H2Data>*>(raw);
 }
 
+// (an H2's, or a format 1, 2, 3 or 5 matrix's)
 template<typename H2Data>
 static butterfly::DistributedLayout64* get_distributed_layout(
     F2Cptr* bmat, const char* caller) {
+  if (bmat == nullptr || *bmat == nullptr) {
+    throw std::invalid_argument(std::string(caller) + ": null matrix handle");
+  }
+  void* h2 = nullptr;
+  c_bpack_get_h2(*bmat, &h2);
+  if (h2 == nullptr) {
+    if (auto* d = fortran_distributed64(bmat)) return &d->layout;
+    throw std::runtime_error(
+        std::string(caller) +
+        ": matrix was not initialized with the distributed64 API");
+  }
   auto* solver = get_h2_solver<H2Data>(bmat, caller);
   if (!solver->distributed_layout) {
     throw std::runtime_error(
@@ -1609,10 +2311,10 @@ void c_bpack_construct_init(int* Npo, int* Ndim, double* Locations, int* nns, in
  * caller's original rank-local order; their format-7 paths perform the
  * required redistribution transparently.
  *
- * These entry-point names are format-neutral so that other ButterflyPACK
- * formats can adopt the same interface later.  The current implementation is
- * intentionally restricted to format=7 and reports that restriction at run
- * time.  Global counts and IDs are 64-bit, while each MPI_Alltoallv peer count
+ * Formats 1, 2, 3 and 5 take the same calls (fortran_construct_init_
+ * distributed64 above): N_global < 2^31, and for now every point gathered
+ * onto every rank and clustered as c_bpack_construct_init clusters them.
+ * Global counts and IDs are 64-bit, while each MPI_Alltoallv peer count
  * and the existing solve/multiply local-size arguments remain INT_MAX-limited.
  */
 void c_bpack_construct_init_distributed64(
@@ -1641,10 +2343,21 @@ void c_bpack_construct_init_distributed64(
     double format_d = 0.0;
     c_bpack_getoption(option, "format", &format_d);
     const int format = static_cast<int>(std::llround(format_d));
-    if (format != 7) {
+    if (format != 7 && !fortran_distributed64_format(format)) {
       throw std::runtime_error(
-          "c_bpack_construct_init_distributed64 currently supports only "
-          "format=7; support for other ButterflyPACK formats is TODO");
+          "c_bpack_construct_init_distributed64 supports formats 1, 2, 3, 5 "
+          "and 7");
+    }
+    if (format != 7) {
+      if (*N_global <= 0 || *N_input_local < 0) {
+        throw std::invalid_argument(
+            "c_bpack_construct_init_distributed64: invalid point count");
+      }
+      fortran_construct_init_distributed64(
+          comm, *N_global, *N_input_local, *Ndim, input_global_ids,
+          input_locations, N_internal_local, bmat, option, stats, msh, ker,
+          ptree);
+      return;
     }
     check_h2_symmetry_option(
         option, comm, "c_bpack_construct_init_distributed64");
@@ -1681,12 +2394,21 @@ void c_bpack_construct_init_distributed64(
     c_bpack_setstats(stats, "Time_C_Mult_Wrapper", &zero);
     if (ker != nullptr) *ker = nullptr;
     c_bpack_wrap_h2(bmat, static_cast<C2Fptr>(solver.release()));
-  } catch (const std::exception& error) {
+  } catch (const std::invalid_argument& error) {
+    // (an argument every rank refuses: one message.  MPI_Abort on world: on
+    // a sub-communicator, Cray MPICH's abort reaches the other ranks as a
+    // segmentation fault, exit 139)
     if (rank == 0) {
-      std::cerr << "c_bpack_construct_init_distributed64: "
-                << error.what() << std::endl;
+      const std::string what = error.what();
+      std::cerr << (what.rfind(__func__, 0) == 0 ? "" : std::string(__func__) + ": ")
+                << what << std::endl;
     }
-    MPI_Abort(comm, 1);
+    MPI_Abort(MPI_COMM_WORLD, 1);
+    throw;
+  } catch (const std::exception& error) {
+    const std::string what = error.what();
+    std::cerr << __func__ << " (rank " << rank << "): " << what << std::endl;
+    MPI_Abort(MPI_COMM_WORLD, 1);
     throw;
   }
 #else
@@ -1714,7 +2436,9 @@ void c_bpack_construct_init_distributed64(
  * global IDs and the two Ndim-coordinate points.  Block callbacks receive
  * point-major row/column coordinates and fill a column-major matrix using the
  * supplied 64-bit leading dimension.  C_QuantApp is passed through unchanged
- * as the callback context.
+ * as the callback context.  Formats 1, 2, 3 and 5 call the block callback
+ * with elem_extract 1 or 2 (then required), one call per rank's part of each
+ * block the Fortran requests (dist64_block_adapter).
  */
 void c_bpack_construct_element_compute_distributed64(
     F2Cptr* bmat, F2Cptr* option, F2Cptr* stats, F2Cptr* msh,
@@ -1722,18 +2446,44 @@ void c_bpack_construct_element_compute_distributed64(
     c_bpack_func_zmn64 C_FuncZmn,
     c_bpack_func_zmn_block64 C_FuncZmnBlock,
     C2Fptr C_QuantApp) {
+#ifdef HAVE_MPI
+  double format_d = 0.0;
+  c_bpack_getoption(option, "format", &format_d);
+  const int format = static_cast<int>(std::llround(format_d));
+  if (format != 7) {
+    if (!fortran_distributed64_format(format)) {
+      throw std::runtime_error(
+          "c_bpack_construct_element_compute_distributed64 supports formats "
+          "1, 2, 3, 5 and 7");
+    }
+    auto* d = fortran_distributed64(bmat);
+    if (d == nullptr) {
+      throw std::runtime_error(
+          "c_bpack_construct_element_compute_distributed64 requires the "
+          "distributed64 constructor");
+    }
+    if (C_FuncZmn == nullptr) {
+      throw std::invalid_argument(
+          "c_bpack_construct_element_compute_distributed64: entry callback is null");
+    }
+    if (C_FuncZmnBlock == nullptr) {
+      throw std::invalid_argument(
+          "c_bpack_construct_element_compute_distributed64: formats 1, 2, 3 and 5 "
+          "take their entries by blocks: the block callback is null");
+    }
+    d->entry = C_FuncZmn;
+    d->block = C_FuncZmnBlock;
+    d->user = C_QuantApp;
+    c_bpack_construct_element_compute_fortran(
+        bmat, option, stats, msh, ker, ptree, &dist64_entry_adapter,
+        &dist64_block_adapter, d);
+    if (fmm::env::trace("phase")) report_adapter_stats(*d, "construction");
+    return;
+  }
   (void)stats;
   (void)msh;
   (void)ker;
   (void)ptree;
-#ifdef HAVE_MPI
-  double format_d = 0.0;
-  c_bpack_getoption(option, "format", &format_d);
-  if (static_cast<int>(std::llround(format_d)) != 7) {
-    throw std::runtime_error(
-        "c_bpack_construct_element_compute_distributed64 currently "
-        "supports only format=7; support for other formats is TODO");
-  }
   if (C_FuncZmn == nullptr) {
     throw std::invalid_argument(
         "c_bpack_construct_element_compute_distributed64: entry callback is null");
@@ -1767,6 +2517,10 @@ void c_bpack_construct_element_compute_distributed64(
 #else
   (void)bmat;
   (void)option;
+  (void)stats;
+  (void)msh;
+  (void)ker;
+  (void)ptree;
   (void)C_FuncZmn;
   (void)C_FuncZmnBlock;
   (void)C_QuantApp;
@@ -2555,6 +3309,20 @@ void c_bpack_solve(C_DT*x, C_DT*b, int*Nloc, int*Nrhs, F2Cptr*bmat, F2Cptr*optio
 	format7_requires_mpi("c_bpack_solve");
 #endif
   }else{
+#ifdef HAVE_MPI
+	if (const auto* d = fortran_distributed64(bmat)) {
+	  // (made with c_bpack_construct_init_distributed64: the caller's rows)
+	  using LData = typename butterfly::fmm_data<C_DT>::type;
+	  std::vector<LData> rhs, solution;
+	  int internal_nloc = dist64_values_to_internal(
+	    d->layout, reinterpret_cast<const LData*>(b), *Nloc, *Nrhs, rhs, "c_bpack_solve");
+	  solution.assign(rhs.size(), LData{});
+	  c_bpack_solve_fortran(reinterpret_cast<C_DT*>(solution.data()), reinterpret_cast<C_DT*>(rhs.data()),
+	                        &internal_nloc, Nrhs, bmat, option, stats, ptree);
+	  dist64_values_from_internal(d->layout, solution, reinterpret_cast<LData*>(x), *Nrhs);
+	  return;
+	}
+#endif
 	c_bpack_solve_fortran(x, b, Nloc, Nrhs, bmat, option, stats, ptree);
   }
 }
@@ -2671,6 +3439,24 @@ void c_bpack_mult(char const * trans, C_DT const * xin,
 	format7_requires_mpi("c_bpack_mult");
 #endif
   }else{
+#ifdef HAVE_MPI
+	if (const auto* d = fortran_distributed64(bmat)) {
+	  // (made with c_bpack_construct_init_distributed64: the caller's rows)
+	  using LData = typename butterfly::fmm_data<C_DT>::type;
+	  if (*Noutloc != *Ninloc) {
+	    throw std::invalid_argument("c_bpack_mult (distributed64): Noutloc must equal Ninloc");
+	  }
+	  std::vector<LData> in, out;
+	  int internal_nloc = dist64_values_to_internal(
+	    d->layout, reinterpret_cast<const LData*>(xin), *Ninloc, *Ncol, in, "c_bpack_mult");
+	  out.assign(in.size(), LData{});
+	  int internal_nout = internal_nloc;
+	  c_bpack_mult_fortran(trans, reinterpret_cast<const C_DT*>(in.data()), reinterpret_cast<C_DT*>(out.data()),
+	                       &internal_nloc, &internal_nout, Ncol, bmat, option, stats, ptree);
+	  dist64_values_from_internal(d->layout, out, reinterpret_cast<LData*>(xout), *Ncol);
+	  return;
+	}
+#endif
 	c_bpack_mult_fortran(trans, xin, xout, Ninloc, Noutloc, Ncol, bmat, option, stats, ptree);
   }
 }
@@ -2763,6 +3549,24 @@ void c_bpack_inv_mult(char const * trans, C_DT const * xin,
 	format7_requires_mpi("c_bpack_inv_mult");
 #endif
   }else{
+#ifdef HAVE_MPI
+	if (const auto* d = fortran_distributed64(bmat)) {
+	  // (made with c_bpack_construct_init_distributed64: the caller's rows)
+	  using LData = typename butterfly::fmm_data<C_DT>::type;
+	  if (*Noutloc != *Ninloc) {
+	    throw std::invalid_argument("c_bpack_inv_mult (distributed64): Noutloc must equal Ninloc");
+	  }
+	  std::vector<LData> in, out;
+	  int internal_nloc = dist64_values_to_internal(
+	    d->layout, reinterpret_cast<const LData*>(xin), *Ninloc, *Ncol, in, "c_bpack_inv_mult");
+	  out.assign(in.size(), LData{});
+	  int internal_nout = internal_nloc;
+	  c_bpack_inv_mult_fortran(trans, reinterpret_cast<const C_DT*>(in.data()), reinterpret_cast<C_DT*>(out.data()),
+	                           &internal_nloc, &internal_nout, Ncol, bmat, option, stats, ptree);
+	  dist64_values_from_internal(d->layout, out, reinterpret_cast<LData*>(xout), *Ncol);
+	  return;
+	}
+#endif
 	c_bpack_inv_mult_fortran(trans, xin, xout, Ninloc, Noutloc, Ncol, bmat, option, stats, ptree);
   }
 }
@@ -3572,6 +4376,243 @@ void c_bpack_logdet(C_DT* phase, C_RDT* logabsdet, F2Cptr* option, F2Cptr* bmat)
   }else{
 	c_bpack_logdet_fortran(phase, logabsdet, option, bmat);
   }
+}
+
+// The points of a distributed64 matrix for the GPU HODLR construction with a
+// GPU evaluator (BPACK_gpu_wrapper.cpp, c_bpack_hodlr_gpu_set_point_source):
+// the coordinates per point, and the ids (0-based, as GPU evaluators take
+// them) and coordinates of the points of nranges ranges of 0-based tree
+// indices [first[r], first[r] + count[r]), packed in range order.  This
+// rank's from its table, the others' by one MPI_Get per range and owner (the
+// batches' ranges are long; a block request's scattered indices take the
+// block adapter's spans).  Called from serial code, like the adapters.
+extern "C" int c_bpack_dist64_point_dimension(void* dist64) {
+#ifdef HAVE_MPI
+  return static_cast<const FortranDistributed64*>(dist64)->dimension;
+#else
+  (void)dist64;
+  return 0;
+#endif
+}
+
+#ifdef HAVE_MPI
+namespace {
+// c_bpack_dist64_fetch_points' work (ids may be null; q, the stats, too)
+void fetch_point_ranges(const FortranDistributed64& d, int nranges, const int64_t* first, const int64_t* count,
+                        int64_t* ids, double* xyz, FortranDistributed64::PointStats* q, const char* caller) {
+  const double t0 = MPI_Wtime();
+  const int64_t n_global = d.layout.global_size;
+  const size_t stride = static_cast<size_t>(d.stride);
+  int64_t total = 0;
+  for (int r = 0; r < nranges; ++r) {
+    if (first[r] < 0 || count[r] < 0 || first[r] + count[r] > n_global) {
+      throw std::out_of_range(std::string(caller) + ": a range outside [0, N_global)");
+    }
+    total += count[r];
+  }
+  std::vector<double> records(static_cast<size_t>(total) * stride);
+  int64_t at = 0, remote = 0, gets = 0;
+  for (int r = 0; r < nranges; ++r) {
+    int64_t t = first[r] + 1;  // (1-based, the table's)
+    const int64_t end = t + count[r];
+    while (t < end) {
+      const int owner = d.owner(t);
+      const int64_t stop = std::min(end, d.ends[static_cast<size_t>(owner)] + 1);
+      double* dst = records.data() + static_cast<size_t>(at) * stride;
+      if (owner == d.layout.rank) {
+        std::copy_n(d.table + static_cast<size_t>(t - d.starts[static_cast<size_t>(owner)]) * stride,
+                    static_cast<size_t>(stop - t) * stride, dst);
+      } else {
+        gets += get_records(d, owner, t, stop - t, dst);
+        remote += stop - t;
+      }
+      at += stop - t;
+      t = stop;
+    }
+  }
+  if (gets > 0) MPI_Win_flush_all(d.window);
+  const int dim = d.dimension;
+  for (int64_t k = 0; k < total; ++k) {
+    const double* rec = records.data() + static_cast<size_t>(k) * stride;
+    if (ids != nullptr) ids[k] = static_cast<int64_t>(rec[0]) - 1;
+    std::copy_n(rec + 1, dim, xyz + k * dim);
+  }
+  if (q != nullptr) {
+    ++q->calls;
+    q->points += total;
+    q->largest = std::max(q->largest, total);
+    q->remote_points += remote;
+    q->gets += gets;
+    q->seconds += MPI_Wtime() - t0;
+  }
+}
+}  // namespace
+#endif
+
+extern "C" void c_bpack_dist64_fetch_points(void* dist64, int nranges, const int64_t* first, const int64_t* count,
+                                            int64_t* ids, double* xyz) {
+#ifdef HAVE_MPI
+  const auto* d = static_cast<const FortranDistributed64*>(dist64);
+  fetch_point_ranges(*d, nranges, first, count, ids, xyz, &d->point_stats, "c_bpack_dist64_fetch_points");
+#else
+  (void)dist64;
+  (void)nranges;
+  (void)first;
+  (void)count;
+  (void)ids;
+  (void)xyz;
+  throw std::logic_error("c_bpack_dist64_fetch_points: this library has no MPI");
+#endif
+}
+
+// The coordinates (Ndim per point) of the points of nranges ranges of 0-based
+// tree indices, packed in range order, for FindKNNs_distributed64 (a Fortran
+// caller: a failure stops the run).  Called from serial code.
+extern "C" void c_bpack_dist64_fetch_coordinates(void* dist64, int nranges, const int64_t* first,
+                                                 const int64_t* count, double* xyz) {
+#ifdef HAVE_MPI
+  try {
+    const auto* d = static_cast<const FortranDistributed64*>(dist64);
+    fetch_point_ranges(*d, nranges, first, count, nullptr, xyz, nullptr, "c_bpack_dist64_fetch_coordinates");
+  } catch (const std::exception& e) {
+    dist64_callback_failed("c_bpack_dist64_fetch_coordinates", e.what());
+  }
+#else
+  (void)dist64;
+  (void)nranges;
+  (void)first;
+  (void)count;
+  (void)xyz;
+  std::cerr << "c_bpack_dist64_fetch_coordinates: this library has no MPI" << std::endl;
+  std::abort();
+#endif
+}
+
+// The k-nearest-neighbour lists of this rank's points (FindKNNs_distributed64;
+// lists: knn x nloc, column major, tree indices, 0 past the last) into the
+// window the other ranks read them through.  Collective.
+extern "C" void c_bpack_dist64_set_knn(void* dist64, int knn, int nloc, const int* lists) {
+#ifdef HAVE_MPI
+  try {
+    auto* d = static_cast<FortranDistributed64*>(dist64);
+    if (knn <= 0) throw std::invalid_argument("knn must be positive");
+    if (d->knn_window != MPI_WIN_NULL) throw std::logic_error("the matrix has knn lists already");
+    const int64_t nlocal = d->layout.internal_local_size;
+    if (static_cast<int64_t>(nloc) != nlocal) throw std::invalid_argument("the list count differs from the local points");
+    MPI_Win_allocate(static_cast<MPI_Aint>(nlocal * knn * static_cast<int64_t>(sizeof(int))),
+                     static_cast<int>(sizeof(int)), MPI_INFO_NULL, d->layout.comm, &d->knn_table, &d->knn_window);
+    MPI_Win_lock_all(MPI_MODE_NOCHECK, d->knn_window);
+    std::copy_n(lists, static_cast<size_t>(nlocal) * static_cast<size_t>(knn), d->knn_table);
+    MPI_Win_sync(d->knn_window);
+    MPI_Barrier(d->layout.comm);  // every table is written before any rank reads one
+    d->knn = knn;
+  } catch (const std::exception& e) {
+    dist64_callback_failed("c_bpack_dist64_set_knn", e.what());
+  }
+#else
+  (void)dist64;
+  (void)knn;
+  (void)nloc;
+  (void)lists;
+  std::cerr << "c_bpack_dist64_set_knn: this library has no MPI" << std::endl;
+  std::abort();
+#endif
+}
+
+// The k-nearest-neighbour lists of n points given by tree index (1-based, any
+// order, repeats allowed) into lists (n x knn, column major: lists[j + k n] is
+// edges[j]'s (k+1)-th neighbour): this rank's from its table, the others' by
+// one MPI_Get per span of one rank's lists (the block adapter's spans).  For
+// the Fortran's knn steps (BPACK_knn_fetch, BPACK_knn_stage), from serial
+// code; a failure stops the run.
+extern "C" void c_bpack_dist64_fetch_knn(void* dist64, int n, const int* edges, int* lists) {
+#ifdef HAVE_MPI
+  try {
+    const auto* d = static_cast<const FortranDistributed64*>(dist64);
+    if (d->knn_window == MPI_WIN_NULL || d->knn <= 0) throw std::logic_error("the matrix has no knn lists");
+    if (n <= 0) return;
+    const double t0 = MPI_Wtime();
+    const int knn = d->knn;
+    const int64_t n_global = d->layout.global_size;
+    std::vector<int64_t> remote;
+    for (int j = 0; j < n; ++j) {
+      const int64_t t = edges[j];
+      if (t < 1 || t > n_global) throw std::out_of_range("a point outside [1, N_global]");
+      if (!d->local(t)) remote.push_back(t);
+    }
+    std::sort(remote.begin(), remote.end());
+    remote.erase(std::unique(remote.begin(), remote.end()), remote.end());
+    constexpr int64_t kGap = 8;  // (as the block adapter's spans)
+    std::vector<int> fetched;
+    std::vector<size_t> where(remote.size());
+    int64_t gets = 0, records = 0;
+    if (!remote.empty()) {
+      struct Span {
+        int owner;
+        int64_t first, count, offset;
+      };
+      std::vector<Span> spans;
+      size_t at = 0;
+      while (at < remote.size()) {
+        const int owner = d->owner(remote[at]);
+        const int64_t last = d->ends[static_cast<size_t>(owner)];
+        const int64_t first = remote[at];
+        size_t end = at + 1;
+        while (end < remote.size() && remote[end] <= last && remote[end] - remote[end - 1] <= kGap) ++end;
+        const int64_t count = remote[end - 1] - first + 1;
+        for (size_t k = at; k < end; ++k) where[k] = static_cast<size_t>(records + remote[k] - first);
+        spans.push_back(Span{owner, first, count, records});
+        records += count;
+        at = end;
+      }
+      fetched.resize(static_cast<size_t>(records) * static_cast<size_t>(knn));
+      for (const Span& span : spans) {
+        gets += get_knn_records(*d, span.owner, span.first, span.count,
+                                fetched.data() + static_cast<size_t>(span.offset) * static_cast<size_t>(knn));
+      }
+      MPI_Win_flush_all(d->knn_window);
+    }
+    const int64_t start = d->starts[static_cast<size_t>(d->layout.rank)];
+    for (int j = 0; j < n; ++j) {
+      const int64_t t = edges[j];
+      const int* row;
+      if (d->local(t)) {
+        row = d->knn_table + static_cast<size_t>(t - start) * static_cast<size_t>(knn);
+      } else {
+        const size_t k = static_cast<size_t>(std::lower_bound(remote.begin(), remote.end(), t) - remote.begin());
+        row = fetched.data() + where[k] * static_cast<size_t>(knn);
+      }
+      for (int c = 0; c < knn; ++c) lists[j + static_cast<size_t>(c) * static_cast<size_t>(n)] = row[c];
+    }
+    FortranDistributed64::KnnStats& st = d->knn_stats;
+    ++st.calls;
+    if (!remote.empty()) ++st.fetching_calls;
+    st.rows += n;
+    st.remote_rows += static_cast<int64_t>(remote.size());
+    st.fetched_rows += records;
+    st.gets += gets;
+    st.seconds += MPI_Wtime() - t0;
+  } catch (const std::exception& e) {
+    dist64_callback_failed("c_bpack_dist64_fetch_knn", e.what());
+  }
+#else
+  (void)dist64;
+  (void)n;
+  (void)edges;
+  (void)lists;
+  std::cerr << "c_bpack_dist64_fetch_knn: this library has no MPI" << std::endl;
+  std::abort();
+#endif
+}
+
+// (C_BPACK_Delete: a format 1, 2, 3 or 5 matrix made with
+// c_bpack_construct_init_distributed64)
+extern "C" void c_bpack_dist64_delete(C2Fptr dist64_ptr) {
+#ifdef HAVE_MPI
+  delete static_cast<FortranDistributed64*>(dist64_ptr);
+#else
+  (void)dist64_ptr;
+#endif
 }
 
 extern "C" void c_bpack_h2_delete(C2Fptr h2_ptr) {

@@ -56,15 +56,52 @@ void c_bpack_wrap_h2(F2Cptr* bmat_Cptr, C2Fptr h2_ptr);
 void c_bpack_get_h2(C2Fptr bmat_Cptr, F2Cptr* h2_ptr);
 void c_bpack_get_gpu(C2Fptr bmat_Cptr, F2Cptr* gpu_ptr);
 void c_bpack_set_gpu(C2Fptr bmat_Cptr, C2Fptr gpu_ptr);
+// (the distributed64 state of a format 1, 2, 3 or 5 matrix, C_BPACK_wrapper.cpp)
+void c_bpack_get_dist64(C2Fptr bmat_Cptr, F2Cptr* dist64_ptr);
+void c_bpack_set_dist64(C2Fptr bmat_Cptr, C2Fptr dist64_ptr);
+void c_bpack_dist64_delete(C2Fptr dist64_ptr);
 void c_bpack_construct_init(int* Npo, int* Ndim, double* Locations, int* nns, int* nlevel, int* tree, int* perms, int* Npo_loc, F2Cptr* bmat, F2Cptr* option,F2Cptr* stats,F2Cptr* msh,F2Cptr* ker,F2Cptr* ptree, void (*C_FuncDistmn)(int*, int*, double*,C2Fptr), void (*C_FuncNearFar)(int*, int*, int*,C2Fptr), C2Fptr C_QuantApp);
+// (the Fortran side of the distributed64 init of formats 1, 2, 3 and 5: the tree's depth and the ranks' ranges
+// of the tree order, then the matrix from the clustered tree; C_BPACK_wrapper.cpp)
+void c_bpack_tree_plan_fortran(int* N, int* Maxlevel, int* ranges, F2Cptr* option, F2Cptr* ptree);
+void c_bpack_construct_init_tree_fortran(int* N, int* Ndim, int* Maxlevel, double* centers, double* radii, double* boundaries, int* N_loc, F2Cptr* bmat, F2Cptr* option, F2Cptr* stats, F2Cptr* msh, F2Cptr* ker, F2Cptr* ptree);
+// (its last step, after c_bpack_set_dist64: the mesh's reference to the state, and with knn > 0 the points'
+// nearest neighbours found across the ranks; collective)
+void c_bpack_dist64_attach_fortran(F2Cptr* bmat, F2Cptr* option, F2Cptr* stats, F2Cptr* msh, F2Cptr* ker, F2Cptr* ptree);
 
 /*
- * Distributed 64-bit ordering interface (currently implemented for format=7).
+ * Distributed 64-bit ordering interface (formats 1, 2, 3, 5 and 7).
  * Global IDs are one-based int64_t values. input_locations is point-major with
  * Ndim coordinates per local point. When bounds_provided is nonzero,
  * global_bounds contains [min0,max0,...] and has length 2*Ndim.
- * c_bpack_solve/c_bpack_mult continue to accept and return vectors in the
- * caller's input rank distribution; the library redistributes them internally.
+ * c_bpack_solve/c_bpack_mult/c_bpack_inv_mult continue to accept and return
+ * vectors in the caller's input rank distribution; the library redistributes
+ * them internally.
+ *
+ * Formats 1 (HODLR/HODBF, HODLR_use_gpu too), 2 (H matrix), 3 (HSS-BF) and 5
+ * (BLR) need N_global < 2^31, nogeo 0 or 1 (1 with xyzsort 0), xyzsort 0, 1
+ * or 2, elem_extract 1 or 2 and both callbacks (the entries are taken by
+ * blocks).  With knn > 0 (and nogeo 0; nogeo 1 sets knn to 0, as
+ * c_bpack_construct_init does) each rank finds the nearest neighbours of its
+ * own points, among the candidates c_bpack_construct_init's search takes,
+ * and keeps only their lists, which the construction's knn steps fetch from
+ * their ranks.  The points are clustered across the ranks as
+ * c_bpack_construct_init clusters the points listed in global-id order
+ * (global_bounds is not used): with distinct sort keys the tree is that API's;
+ * equal keys (points on a lattice) can order their ties differently.  No rank
+ * holds more than its range of the tree order: its points' ids and
+ * coordinates, which the other ranks read through an MPI window when a block
+ * needs them; the library keeps no coordinates, new2old or old2new, so
+ * c_bpack_new2old and c_bpack_old2new refuse such a matrix
+ * (c_bpack_get_distributed_layout64 holds its ordering), and
+ * c_bpack_extractelement takes tree indices (its rows idxs..idxe hold the ids
+ * the layout's internal_global_ids lists).  With HODLR_use_gpu a GPU
+ * evaluator (bpack_gpu.h) works as with c_bpack_construct_init, its ids the
+ * 1-based ones minus one: each batch of the construction's evaluations gets
+ * the points of its blocks' rows and columns from their ranks; without one
+ * the GPU construction takes the entries from the host.  The init sets option
+ * cpp to 1 (the callbacks are C ones).  c_bpack_delete of such a matrix is
+ * collective (it frees the window).
  */
 typedef void (*c_bpack_func_zmn64)(const int64_t*, const int64_t*, const double*, const double*, const int*, C_DT*, C2Fptr);
 typedef void (*c_bpack_func_zmn_block64)(const int64_t*, const int64_t*, const int64_t*, const int64_t*, const double*, const double*, const int*, C_DT*, const int64_t*, C2Fptr);

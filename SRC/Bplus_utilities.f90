@@ -25209,6 +25209,7 @@ end subroutine BF_block_extraction_multiply_oneblock_last
       integer statusm(MPI_status_size), statusn(MPI_status_size)
 
       if (option%elem_extract == 0) then
+         call BPACK_require(.not. msh%distributed64, 'a distributed64 matrix takes its entries by blocks: set elem_extract 1 or 2')
 
          t1 = MPI_Wtime()
 
@@ -25390,23 +25391,27 @@ end subroutine BF_block_extraction_multiply_oneblock_last
             if (option%cpp == 1) then
                call c_f_procpointer(ker%C_FuncZmnBlock, proc_C)
                ! !>***** parallel extraction of the data
-               do ii = 1, idx_row
-                  allrows(ii) = abs(msh%new2old(allrows(ii)))
-               enddo
-               do jj = 1, idx_col
-                  allcols(jj) = abs(msh%new2old(allcols(jj)))
-               enddo
+               if (.not. msh%distributed64) then  ! (a distributed64 mesh: the callbacks take tree indices)
+                  do ii = 1, idx_row
+                     allrows(ii) = abs(msh%new2old(allrows(ii)))
+                  enddo
+                  do jj = 1, idx_col
+                     allcols(jj) = abs(msh%new2old(allcols(jj)))
+                  enddo
+               endif
                pgidx = pgidx - 1
                call proc_C(Ninter, idx_row, idx_col, idx_dat, allrows, allcols, alldat_loc, rowidx, colidx, pgidx, Npmap, pmaps, ker%C_QuantApp)
             else
                proc => ker%FuncZmnBlock
                ! !>***** parallel extraction of the data
-               do ii = 1, idx_row
-                  allrows(ii) = abs(msh%new2old(allrows(ii)))
-               enddo
-               do jj = 1, idx_col
-                  allcols(jj) = abs(msh%new2old(allcols(jj)))
-               enddo
+               if (.not. msh%distributed64) then  ! (a distributed64 mesh: the callbacks take tree indices)
+                  do ii = 1, idx_row
+                     allrows(ii) = abs(msh%new2old(allrows(ii)))
+                  enddo
+                  do jj = 1, idx_col
+                     allcols(jj) = abs(msh%new2old(allcols(jj)))
+                  enddo
+               endif
                call proc(Ninter, allrows, allcols, alldat_loc, rowidx, colidx, pgidx, Npmap, pmaps, ker%QuantApp)
             endif
 
@@ -25594,6 +25599,7 @@ end subroutine BF_block_extraction_multiply_oneblock_last
       if (gpu_info == 0) then
          passflag = 2
       else if (option%elem_extract == 0) then
+         call BPACK_require(.not. msh%distributed64, 'a distributed64 matrix takes its entries by blocks: set elem_extract 1 or 2')
 
          t1 = MPI_Wtime()
 
@@ -25821,23 +25827,27 @@ end subroutine BF_block_extraction_multiply_oneblock_last
             if (option%cpp == 1) then
                call c_f_procpointer(ker%C_FuncZmnBlock, proc_C)
                ! !>***** parallel extraction of the data
-               do ii = 1, idx_row
-                  allrows(ii) = abs(msh%new2old(allrows(ii)))
-               enddo
-               do jj = 1, idx_col
-                  allcols(jj) = abs(msh%new2old(allcols(jj)))
-               enddo
+               if (.not. msh%distributed64) then  ! (a distributed64 mesh: the callbacks take tree indices)
+                  do ii = 1, idx_row
+                     allrows(ii) = abs(msh%new2old(allrows(ii)))
+                  enddo
+                  do jj = 1, idx_col
+                     allcols(jj) = abs(msh%new2old(allcols(jj)))
+                  enddo
+               endif
                pgidx = pgidx - 1
                call proc_C(Ninter, idx_row, idx_col, idx_dat, allrows, allcols, alldat_loc, rowidx, colidx, pgidx, Npmap, pmaps, ker%C_QuantApp)
             else
                proc => ker%FuncZmnBlock
                ! !>***** parallel extraction of the data
-               do ii = 1, idx_row
-                  allrows(ii) = abs(msh%new2old(allrows(ii)))
-               enddo
-               do jj = 1, idx_col
-                  allcols(jj) = abs(msh%new2old(allcols(jj)))
-               enddo
+               if (.not. msh%distributed64) then  ! (a distributed64 mesh: the callbacks take tree indices)
+                  do ii = 1, idx_row
+                     allrows(ii) = abs(msh%new2old(allrows(ii)))
+                  enddo
+                  do jj = 1, idx_col
+                     allcols(jj) = abs(msh%new2old(allcols(jj)))
+                  enddo
+               endif
                call proc(Ninter, allrows, allcols, alldat_loc, rowidx, colidx, pgidx, Npmap, pmaps, ker%QuantApp)
             endif
 
@@ -25939,23 +25949,27 @@ end subroutine BF_block_extraction_multiply_oneblock_last
             if (option%cpp == 1) then
                call c_f_procpointer(ker%C_FuncZmnBlock, proc_C)
                ! !>***** parallel extraction of the data
-               do ii = 1, idx_row
-                  allrows(ii) = abs(msh%new2old(allrows(ii)))
-               enddo
-               do jj = 1, idx_col
-                  allcols(jj) = abs(msh%new2old(allcols(jj)))
-               enddo
+               if (.not. msh%distributed64) then  ! (a distributed64 mesh: the callbacks take tree indices)
+                  do ii = 1, idx_row
+                     allrows(ii) = abs(msh%new2old(allrows(ii)))
+                  enddo
+                  do jj = 1, idx_col
+                     allcols(jj) = abs(msh%new2old(allcols(jj)))
+                  enddo
+               endif
                pgidx = pgidx - 1
                call proc_C(Ninter, idx_row, idx_col, idx_dat, allrows, allcols, alldat_loc, rowidx, colidx, pgidx, Npmap, pmaps, ker%C_QuantApp)
             else
                proc => ker%FuncZmnBlock
                ! !>***** parallel extraction of the data
-               do ii = 1, idx_row
-                  allrows(ii) = abs(msh%new2old(allrows(ii)))
-               enddo
-               do jj = 1, idx_col
-                  allcols(jj) = abs(msh%new2old(allcols(jj)))
-               enddo
+               if (.not. msh%distributed64) then  ! (a distributed64 mesh: the callbacks take tree indices)
+                  do ii = 1, idx_row
+                     allrows(ii) = abs(msh%new2old(allrows(ii)))
+                  enddo
+                  do jj = 1, idx_col
+                     allcols(jj) = abs(msh%new2old(allcols(jj)))
+                  enddo
+               endif
                call proc(Ninter, allrows, allcols, alldat_loc, rowidx, colidx, pgidx, Npmap, pmaps, ker%QuantApp)
             endif
 

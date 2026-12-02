@@ -273,6 +273,18 @@ module BPACK_GPU
          integer(c_int64_t) :: ids(*)
       end subroutine c_bpack_hodlr_gpu_set_points
 
+      subroutine c_bpack_hodlr_gpu_set_point_source(gpu, n, dist64) bind(c, name="c_bpack_hodlr_gpu_set_point_source")
+         import :: c_ptr, c_int64_t
+         type(c_ptr), value :: gpu, dist64
+         integer(c_int64_t) :: n
+      end subroutine c_bpack_hodlr_gpu_set_point_source
+
+      subroutine c_bpack_hodlr_gpu_point_stats(gpu, out) bind(c, name="c_bpack_hodlr_gpu_point_stats")
+         import :: c_ptr, c_double
+         type(c_ptr), value :: gpu
+         real(c_double) :: out(5)
+      end subroutine c_bpack_hodlr_gpu_point_stats
+
       subroutine c_bpack_hodlr_gpu_set_addend(gpu, n, nu, nv, r, u, v, umap, vmap) bind(c, name="c_bpack_hodlr_gpu_set_addend")
          import :: c_ptr, c_int64_t, c_int
          type(c_ptr), value :: gpu, u, v, umap, vmap
@@ -1504,6 +1516,8 @@ contains
    !> Give the GPU backend the points of the matrix in tree order (before
    !> msh%xyz is freed), for the HODLR construction with a GPU evaluator: their
    !> 0-based original indices, and their coordinates when msh%xyz has them.
+   !> A distributed64 matrix has no such table: the backend fetches the points
+   !> each batch of its evaluations needs from their ranks (bmat%dist64).
    subroutine HODLR_gpu_set_points(bmat, option, msh)
       type(Bmatrix)::bmat
       type(Hoption)::option
@@ -1515,6 +1529,11 @@ contains
       integer i
 
       if (option%HODLR_use_gpu <= 0 .or. option%format /= HODLR .or. .not. c_associated(bmat%gpu)) return
+      if (msh%distributed64) then
+         n = msh%Nunk
+         call c_bpack_hodlr_gpu_set_point_source(bmat%gpu, n, bmat%dist64)
+         return
+      endif
       if (.not. allocated(msh%new2old)) return
       dim = 0
       if (allocated(msh%xyz)) then

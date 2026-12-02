@@ -68,6 +68,17 @@ void c_bpack_getoption(void** option, char const* nam, double* val_d);
 }
 #endif
 
+#ifdef BPACK_GPU_ENABLED
+// The points of a distributed64 matrix (C_BPACK_wrapper.cpp, Bmatrix%dist64):
+// their coordinates per point, and the GPU HODLR construction's source of
+// them (bpack::gpu::HodlrConstruct::PointFetchFn)
+extern "C" {
+int c_bpack_dist64_point_dimension(void* dist64);
+void c_bpack_dist64_fetch_points(void* dist64, int nranges, const int64_t* first, const int64_t* count, int64_t* ids,
+                                 double* xyz);
+}
+#endif
+
 namespace {
 
 [[noreturn]] void gpu_fail(const char* where, const char* what) {
@@ -723,6 +734,41 @@ void c_bpack_hodlr_gpu_set_points(void* gpu, const int64_t* n, const int* dim, c
   (void)dim;
   (void)xyz;
   (void)ids;
+#endif
+}
+
+// ... or, for a distributed64 matrix (dist64: its Bmatrix%dist64), where to
+// fetch them: no rank holds them all, and each batch of a GPU evaluator's
+// evaluations gets the points of its blocks alone (HodlrConstruct::stage_points)
+void c_bpack_hodlr_gpu_set_point_source(void* gpu, const int64_t* n, void* dist64) {
+#ifdef BPACK_GPU_ENABLED
+  try {
+    if (dist64 == nullptr) throw std::invalid_argument("the matrix has no distributed64 state");
+    construct_of(gpu, "c_bpack_hodlr_gpu_set_point_source")
+        .set_point_source(*n, c_bpack_dist64_point_dimension(dist64), &c_bpack_dist64_fetch_points, dist64);
+  } catch (const std::exception& e) {
+    gpu_fail("c_bpack_hodlr_gpu_set_point_source", e.what());
+  }
+#else
+  (void)gpu;
+  (void)n;
+  (void)dist64;
+#endif
+}
+
+// BPACK_TRACE=phase: out[0 .. 4] = the GPU construction's point tables since
+// the last call, their points, the bytes of the largest, their seconds, and
+// the device heap's peak bytes (HodlrConstruct::point_stats)
+void c_bpack_hodlr_gpu_point_stats(void* gpu, double* out) {
+  for (int k = 0; k < 5; ++k) out[k] = 0.0;
+#ifdef BPACK_GPU_ENABLED
+  try {
+    construct_of(gpu, "c_bpack_hodlr_gpu_point_stats").point_stats(out);
+  } catch (const std::exception& e) {
+    gpu_fail("c_bpack_hodlr_gpu_point_stats", e.what());
+  }
+#else
+  (void)gpu;
 #endif
 }
 

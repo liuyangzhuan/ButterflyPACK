@@ -33,7 +33,7 @@ endif()
 # drivers use the shared CUDA runtime, as the library does.
 if (enable_h2_gpu)
   add_library(bpack_example_gpu OBJECT gpu/laplace3d_gpu.cu gpu/rbf3d_gpu.cu gpu/vie3d_gpu.cu gpu/emsurf_gpu.cu
-                                       gpu/butterfly_gpu.cu)
+                                       gpu/butterfly_gpu.cu gpu/distributed64_gpu.cu)
   set_target_properties(bpack_example_gpu PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
 endif()
 function(bpack_example_gpu_evaluators target)
@@ -303,6 +303,10 @@ set(CLAPLACE3DH2 Laplace3D_H2Test_Driver.cpp)
 add_executable(claplace3d_h2 ${CLAPLACE3DH2})
 target_link_libraries(claplace3d_h2 ${all_link_libs_d})
 bpack_example_gpu_evaluators(claplace3d_h2)
+# the distributed64 API on formats 1, 2, 3 and 5 against the legacy API
+add_executable(cdistributed64_test Distributed64_Test_Driver.cpp)
+target_link_libraries(cdistributed64_test ${all_link_libs_d})
+bpack_example_gpu_evaluators(cdistributed64_test)
 endif()
 
 if ((CMAKE_CXX_COMPILER_ID STREQUAL "GNU") OR (CMAKE_CXX_COMPILER_ID STREQUAL "PGI") OR (CMAKE_CXX_COMPILER_ID STREQUAL "Intel"))

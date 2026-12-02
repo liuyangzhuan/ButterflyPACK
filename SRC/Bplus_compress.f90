@@ -541,10 +541,15 @@ contains
          integer*8, allocatable :: nnz_blk(:)
          real(kind=8), allocatable :: flops_blk(:)
          integer :: b
+         logical :: staged
 
          allocate (nnz_blk(nr*nc), flops_blk(nr*nc))
          nnz_blk = 0
          flops_blk = 0
+         !>**** a distributed64 matrix's knn lists, which the tasks read (BPACK_knn_lookup), are
+         !> fetched here, for all of the level's local blocks at once
+         staged = option%knn > 0 .and. msh%distributed64
+         if (staged) call stage_knn(half)
 #ifdef HAVE_OPENMP
          if (omp_in_parallel()) then
             call sample_blocks(half, nnz_blk, flops_blk)
@@ -558,6 +563,7 @@ contains
 #else
          call sample_blocks(half, nnz_blk, flops_blk)
 #endif
+         if (staged) call BPACK_knn_release(msh)
          nnz_level = 0
          flops_level = 0
          do b = 1, nr*nc
@@ -599,6 +605,36 @@ contains
 #endif
       end subroutine sample_blocks
 
+      !>**** sample_level's staging: the points whose lists the level's local blocks read (each
+      !> block's BF_knn_R_edges or BF_knn_C_edges), counted, then listed
+      subroutine stage_knn(half)
+         character, intent(in) :: half
+         integer, allocatable :: kall(:), ke(:)
+         integer :: bi, bj, gi, gj, ne, total, pass
+
+         total = 0
+         do pass = 1, 2
+            if (pass == 2) allocate (kall(max(total, 1)))
+            total = 0
+            do bi = 1, nr
+               do bj = 1, nc
+                  gi = (bi - 1)*inc_r + idx_r
+                  gj = (bj - 1)*inc_c + idx_c
+                  if (half == 'R') then
+                     call BF_knn_R_edges(blocks, msh, gi, gj, level, ke, ne)
+                  else
+                     call BF_knn_C_edges(blocks, msh, gi, gj, level, ke, ne)
+                  endif
+                  if (pass == 2 .and. ne > 0) kall(total + 1:total + ne) = ke(1:ne)
+                  total = total + ne
+                  deallocate (ke)
+               enddo
+            enddo
+         enddo
+         call BPACK_knn_stage(msh, option, total, kall)
+         deallocate (kall)
+      end subroutine stage_knn
+
    end subroutine BF_compress_NlogN
 
 
@@ -637,7 +673,7 @@ contains
       type(proctree)::ptree
 
       integer, allocatable:: select_row(:), select_row_tmp(:), select_column(:), column_pivot(:), row_pivot(:)
-      integer, allocatable:: select_row_rr(:), select_column_rr(:), order(:)
+      integer, allocatable:: select_row_rr(:), select_column_rr(:), order(:), nnr(:, :)
       DT, allocatable:: UU(:, :), VV(:, :), matrix_little(:, :), matrix_little_inv(:, :), matrix_U(:, :), matrix_V(:, :), matrix_V_tmp(:, :), matrix_tmp(:, :), matrix_little_cc(:, :), core(:, :), core_tmp(:, :), core_tmp1(:, :), tau(:)
 
       integer, allocatable::jpvt(:)
@@ -818,17 +854,19 @@ contains
                   rankmax_r=0
                   ! if(option%knn>0 .and. depth==0)then
                   if(depth==0)then
-                     if (level /= level_butterfly + 1) then
+                     if (level /= level_butterfly + 1 .and. option%knn > 0) then
                      ! call linspaceI(1, nrow, rankmax_r1, select_row(1:rankmax_r1))
+                     allocate (nnr(ncol, option%knn))
+                     call BPACK_knn_fetch(msh, option, ncol, treequant(index_ij)%skel_cols, nnr)
                      do j = 1, ncol
-                        edge_n = treequant(index_ij)%skel_cols(j)
                         do jjj = 1, option%knn
-                        if (msh%nns(edge_n, jjj) >= treequant(index_ij)%header_m .and. msh%nns(edge_n, jjj) <= treequant(index_ij)%header_m + treequant(index_ij)%M -1) then
+                        if (nnr(j, jjj) >= treequant(index_ij)%header_m .and. nnr(j, jjj) <= treequant(index_ij)%header_m + treequant(index_ij)%M -1) then
                            rankmax_r1 = rankmax_r1 + 1
-                           select_row(rankmax_r1) = msh%nns(edge_n, jjj) + 1 - treequant(index_ij)%header_m
+                           select_row(rankmax_r1) = nnr(j, jjj) + 1 - treequant(index_ij)%header_m
                         endif
                         enddo
                      enddo
+                     deallocate (nnr)
                      endif
                      call remove_dup_int(select_row, rankmax_r1, rankmax_r)
                      do i = 1, rankmax_r
@@ -1432,6 +1470,93 @@ contains
 
 
 
+   !>**** The columns (tree indices) whose nearest neighbours BF_compress_NlogN_oneblock_R_sample takes
+   !> as candidate rows of block (index_i, index_j) at level (option%knn > 0): the block's columns at
+   !> level 0, else its two children's skeleton columns of level - 1; none at level_butterfly + 1.
+   !> BF_compress_NlogN's staging (sample_level) lists the same ones before its tasks.
+   subroutine BF_knn_R_edges(blocks, msh, index_i, index_j, level, edges, n)
+      implicit none
+      type(matrixblock)::blocks
+      type(mesh)::msh
+      integer index_i, index_j, level, n
+      integer, allocatable :: edges(:)
+      integer level_butterfly, group_n, header_n, header_n2, index_ii, index_jj, index_ii_loc, index_jj_loc, nn1, nn2, j
+
+      n = 0
+      level_butterfly = blocks%level_butterfly
+      if (level == level_butterfly + 1) then
+         allocate (edges(0))
+         return
+      endif
+      group_n = blocks%col_group*2**(level_butterfly - level) - 1 + index_j
+      header_n = msh%basis_group(group_n)%head
+      if (level == 0) then
+         n = msh%basis_group(group_n)%tail - msh%basis_group(group_n)%head + 1
+         allocate (edges(n))
+         do j = 1, n
+            edges(j) = header_n + j - 1
+         enddo
+      else
+         header_n2 = msh%basis_group(2*group_n + 1)%head
+         index_ii = int((index_i + 1)/2); index_jj = 2*index_j - 1
+         index_ii_loc = (index_ii - blocks%ButterflySkel(level - 1)%idx_r)/blocks%ButterflySkel(level - 1)%inc_r + 1
+         index_jj_loc = (index_jj - blocks%ButterflySkel(level - 1)%idx_c)/blocks%ButterflySkel(level - 1)%inc_c + 1
+         nn1 = size(blocks%ButterflySkel(level - 1)%inds(index_ii_loc, index_jj_loc)%array, 1)
+         nn2 = size(blocks%ButterflySkel(level - 1)%inds(index_ii_loc, index_jj_loc + 1)%array, 1)
+         n = nn1 + nn2
+         allocate (edges(n))
+         do j = 1, nn1
+            edges(j) = blocks%ButterflySkel(level - 1)%inds(index_ii_loc, index_jj_loc)%array(j) + header_n - 1
+         enddo
+         do j = 1, nn2
+            edges(nn1 + j) = blocks%ButterflySkel(level - 1)%inds(index_ii_loc, index_jj_loc + 1)%array(j) + header_n2 - 1
+         enddo
+      endif
+   end subroutine BF_knn_R_edges
+
+   !>**** The rows whose nearest neighbours BF_compress_NlogN_oneblock_C_sample takes as candidate
+   !> columns of block (index_i, index_j) at level (option%knn > 0): the block's rows at
+   !> level_butterfly + 1, else its two children's skeleton rows of level + 1; none at level 0
+   subroutine BF_knn_C_edges(blocks, msh, index_i, index_j, level, edges, n)
+      implicit none
+      type(matrixblock)::blocks
+      type(mesh)::msh
+      integer index_i, index_j, level, n
+      integer, allocatable :: edges(:)
+      integer level_butterfly, group_m, header_m, header_m2, index_ii, index_jj, index_ii_loc, index_jj_loc, mm1, mm2, i
+
+      n = 0
+      level_butterfly = blocks%level_butterfly
+      if (level == 0) then
+         allocate (edges(0))
+         return
+      endif
+      group_m = blocks%row_group*2**(level - 1) - 1 + index_i
+      header_m = msh%basis_group(group_m)%head
+      if (level == level_butterfly + 1) then
+         n = msh%basis_group(group_m)%tail - msh%basis_group(group_m)%head + 1
+         allocate (edges(n))
+         do i = 1, n
+            edges(i) = header_m + i - 1
+         enddo
+      else
+         header_m2 = msh%basis_group(2*group_m + 1)%head
+         index_jj = int((index_j + 1)/2); index_ii = 2*index_i - 1
+         index_ii_loc = (index_ii - blocks%ButterflySkel(level + 1)%idx_r)/blocks%ButterflySkel(level + 1)%inc_r + 1
+         index_jj_loc = (index_jj - blocks%ButterflySkel(level + 1)%idx_c)/blocks%ButterflySkel(level + 1)%inc_c + 1
+         mm1 = size(blocks%ButterflySkel(level + 1)%inds(index_ii_loc, index_jj_loc)%array, 1)
+         mm2 = size(blocks%ButterflySkel(level + 1)%inds(index_ii_loc + 1, index_jj_loc)%array, 1)
+         n = mm1 + mm2
+         allocate (edges(n))
+         do i = 1, mm1
+            edges(i) = blocks%ButterflySkel(level + 1)%inds(index_ii_loc, index_jj_loc)%array(i) + header_m - 1
+         enddo
+         do i = 1, mm2
+            edges(mm1 + i) = blocks%ButterflySkel(level + 1)%inds(index_ii_loc + 1, index_jj_loc)%array(i) + header_m2 - 1
+         enddo
+      endif
+   end subroutine BF_knn_C_edges
+
    subroutine BF_compress_NlogN_oneblock_R_sample(submats, blocks, boundary_map, Nboundall,Ninadmissible, groupm_start, option, stats, msh, ker, ptree, index_i, index_j, index_ij, level, nnz_loc, flops)
 
 
@@ -1463,7 +1588,7 @@ contains
 
       integer, allocatable::jpvt(:)
       integer Nlayer, passflag, levelm, nrow, ncol,rank_new
-      integer, allocatable :: edges(:)
+      integer, allocatable :: edges(:), nnr(:, :)
       integer nbr, lo, hi
 
       integer, allocatable :: rankmax_for_butterfly(:), rankmin_for_butterfly(:), mrange(:), nrange(:), mrange1(:), nrange1(:), mmap(:), nmap(:)
@@ -1526,31 +1651,25 @@ contains
       header_m = msh%basis_group(group_m)%head
       header_n = msh%basis_group(group_n)%head
       if (2*group_n + 1 <= size(msh%basis_group, 1)) header_n2 = msh%basis_group(2*group_n + 1)%head
-      if (level /= level_butterfly + 1) then
-      allocate (edges(nn))
-      do j = 1, nn
-         if (level == 0) then
-            edges(j) = header_n + j - 1
-         elseif (j <= nn1) then
-            edges(j) = blocks%ButterflySkel(level - 1)%inds(index_ii_loc, index_jj_loc)%array(j) + header_n - 1
-         else
-            edges(j) = blocks%ButterflySkel(level - 1)%inds(index_ii_loc, index_jj_loc + 1)%array(j - nn1) + header_n2 - 1
-         endif
-      enddo
-      !>**** neighbour by neighbour: msh%nns is (Nunk, knn), so this reads down
-      !> its columns; the candidates' order is free, as remove_dup_int_range sorts
+      if (level /= level_butterfly + 1 .and. option%knn > 0) then
+      call BF_knn_R_edges(blocks, msh, index_i, index_j, level, edges, nbr)
+      call assert(nbr == nn, 'BF_compress_NlogN_oneblock_R_sample: knn edges differ from the columns')
+      allocate (nnr(nn, option%knn))
+      call BPACK_knn_lookup(msh, option, nn, edges, nnr)
+      !>**** neighbour by neighbour: the lists are (nn, knn), so this reads down
+      !> their columns; the candidates' order is free, as remove_dup_int_range sorts
       lo = msh%basis_group(group_m)%head
       hi = msh%basis_group(group_m)%tail
       do jjj = 1, option%knn
          do j = 1, nn
-            nbr = msh%nns(edges(j), jjj)
+            nbr = nnr(j, jjj)
             if (nbr >= lo .and. nbr <= hi) then
                rankmax_r1 = rankmax_r1 + 1
                select_row(rankmax_r1) = nbr + 1 - header_m
             endif
          enddo
       enddo
-      deallocate (edges)
+      deallocate (edges, nnr)
       endif
 
       call remove_dup_int_range(select_row, rankmax_r1, rankmax_r, mm)
@@ -3758,7 +3877,7 @@ do i_dim = 1,dims_row(dim)
 
       integer, allocatable::jpvt(:)
       integer Nlayer, levelm, group_m_mid, group_n_mid, idxstart, idxend, nrow, ncol
-      integer, allocatable :: edges(:)
+      integer, allocatable :: edges(:), nnr(:, :)
       integer nbr, lo, hi
       integer, allocatable :: rankmax_for_butterfly(:), rankmin_for_butterfly(:), mrange(:), nrange(:), mrange1(:), nrange1(:), mmap(:), nmap(:)
       integer::passflag = 0
@@ -3823,30 +3942,24 @@ do i_dim = 1,dims_row(dim)
       header_m = msh%basis_group(group_m)%head
       header_n = msh%basis_group(group_n)%head
       if (2*group_m + 1 <= size(msh%basis_group, 1)) header_m2 = msh%basis_group(2*group_m + 1)%head
-      if (level /= 0) then
-      allocate (edges(mm))
-      do i = 1, mm
-         if (level == level_butterfly + 1) then
-            edges(i) = header_m + i - 1
-         elseif (i <= mm1) then
-            edges(i) = blocks%ButterflySkel(level + 1)%inds(index_ii_loc, index_jj_loc)%array(i) + header_m - 1
-         else
-            edges(i) = blocks%ButterflySkel(level + 1)%inds(index_ii_loc + 1, index_jj_loc)%array(i - mm1) + header_m2 - 1
-         endif
-      enddo
+      if (level /= 0 .and. option%knn > 0) then
+      call BF_knn_C_edges(blocks, msh, index_i, index_j, level, edges, nbr)
+      call assert(nbr == mm, 'BF_compress_NlogN_oneblock_C_sample: knn edges differ from the rows')
+      allocate (nnr(mm, option%knn))
+      call BPACK_knn_lookup(msh, option, mm, edges, nnr)
       !>**** neighbour by neighbour, as in BF_compress_NlogN_oneblock_R_sample
       lo = msh%basis_group(group_n)%head
       hi = msh%basis_group(group_n)%tail
       do iii = 1, option%knn
          do i = 1, mm
-            nbr = msh%nns(edges(i), iii)
+            nbr = nnr(i, iii)
             if (nbr >= lo .and. nbr <= hi) then
                rankmax_c1 = rankmax_c1 + 1
                select_column(rankmax_c1) = nbr + 1 - header_n
             endif
          enddo
       enddo
-      deallocate (edges)
+      deallocate (edges, nnr)
       endif
 
 
@@ -5406,6 +5519,7 @@ do i_dim = 1,dims_row(dim)
    subroutine BF_compress_N15(blocks, boundary_map, Nboundall, Ninadmissible, groupm_start, option, Memory, stats, msh, ker, ptree, statflag)
 
       implicit none
+      integer, allocatable :: nnm(:, :), nnn(:, :)  ! (the knn lists of the rows, columns)
 
       integer Nboundall, Ninadmissible, statflag
       integer boundary_map(:,:)
@@ -5631,12 +5745,15 @@ if(option%elem_extract>=1)then ! advancing multiple acas for entry extraction
                      r_est_knn_r = 0
                      r_est_knn_c = 0
 
+                     allocate (nnm(M, option%knn), nnn(N, option%knn))
+                     call BPACK_knn_fetch_range(msh, option, header_m, M, nnm)
+                     call BPACK_knn_fetch_range(msh, option, header_n, N, nnn)
                      do i = 1, M
                         edge_m = header_m + i - 1
                         do iii = 1, option%knn
-                           if (msh%nns(edge_m, iii) >= header_n .and. msh%nns(edge_m, iii) <= header_n + N - 1) then
+                           if (nnm(i, iii) >= header_n .and. nnm(i, iii) <= header_n + N - 1) then
                               r_est_knn_c = r_est_knn_c + 1
-                              select_column_knn(r_est_knn_c) = msh%nns(edge_m, iii) + 1 - header_n
+                              select_column_knn(r_est_knn_c) = nnm(i, iii) + 1 - header_n
                            endif
                         enddo
                      enddo
@@ -5646,14 +5763,15 @@ if(option%elem_extract>=1)then ! advancing multiple acas for entry extraction
                      do j = 1, N
                         edge_n = header_n + j - 1
                         do jjj = 1, option%knn
-                           if (msh%nns(edge_n, jjj) >= header_m .and. msh%nns(edge_n, jjj) <= header_m + M - 1) then
+                           if (nnn(j, jjj) >= header_m .and. nnn(j, jjj) <= header_m + M - 1) then
                               r_est_knn_r = r_est_knn_r + 1
-                              select_row_knn(r_est_knn_r) = msh%nns(edge_n, jjj) + 1 - header_m
+                              select_row_knn(r_est_knn_r) = nnn(j, jjj) + 1 - header_m
                            endif
                         enddo
                      enddo
                      r_est_tmp = r_est_knn_r
                      if (r_est_knn_r > 0) call remove_dup_int(select_row_knn, r_est_tmp, r_est_knn_r)
+                     deallocate (nnm, nnn)
                      if (r_est_knn_r > 0 .and. r_est_knn_c > 0) then
                         submats(index_ij_loc*2-1)%nr=M
                         submats(index_ij_loc*2-1)%nc=r_est_knn_c
@@ -8895,6 +9013,7 @@ time_tmp = time_tmp + n2 - n1
 
 
       implicit none
+      integer, allocatable :: nnm(:, :), nnn(:, :)  ! (the knn lists of the rows, columns)
 
       integer rank, rank0, rankup, ranknew, row, column, rankmax, N, M, rmax, rmax0
       DT, allocatable:: row_R(:, :), row_R_knn(:, :), row_Rtmp(:, :), row_Rtmp_knn(:, :), column_R(:, :), column_R_knn(:, :), column_RT(:, :), fullmat(:, :), fullmat1(:, :)
@@ -8972,12 +9091,15 @@ time_tmp = time_tmp + n2 - n1
          r_est_knn_r = 0
          r_est_knn_c = 0
 
+         allocate (nnm(M, option%knn), nnn(N, option%knn))
+         call BPACK_knn_fetch_range(msh, option, header_m, M, nnm)
+         call BPACK_knn_fetch_range(msh, option, header_n, N, nnn)
          do i = 1, M
             edge_m = header_m + i - 1
             do iii = 1, option%knn
-               if (msh%nns(edge_m, iii) >= header_n .and. msh%nns(edge_m, iii) <= header_n + N - 1) then
+               if (nnm(i, iii) >= header_n .and. nnm(i, iii) <= header_n + N - 1) then
                   r_est_knn_c = r_est_knn_c + 1
-                  select_column_knn(r_est_knn_c) = msh%nns(edge_m, iii) + 1 - header_n
+                  select_column_knn(r_est_knn_c) = nnm(i, iii) + 1 - header_n
                endif
             enddo
          enddo
@@ -8988,14 +9110,15 @@ time_tmp = time_tmp + n2 - n1
          do j = 1, N
             edge_n = header_n + j - 1
             do jjj = 1, option%knn
-               if (msh%nns(edge_n, jjj) >= header_m .and. msh%nns(edge_n, jjj) <= header_m + M - 1) then
+               if (nnn(j, jjj) >= header_m .and. nnn(j, jjj) <= header_m + M - 1) then
                   r_est_knn_r = r_est_knn_r + 1
-                  select_row_knn(r_est_knn_r) = msh%nns(edge_n, jjj) + 1 - header_m
+                  select_row_knn(r_est_knn_r) = nnn(j, jjj) + 1 - header_m
                endif
             enddo
          enddo
          r_est_tmp = r_est_knn_r
          if (r_est_knn_r > 0) call remove_dup_int(select_row_knn, r_est_tmp, r_est_knn_r)
+         deallocate (nnm, nnn)
          allocate (row_R_knn(r_est_knn_r, N))
          allocate (row_Rtmp_knn(r_est_knn_r, N))
          allocate (core_knn(r_est_knn_r, r_est_knn_c))

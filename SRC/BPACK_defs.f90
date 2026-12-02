@@ -784,6 +784,7 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         integer Maxlevel
         type(c_ptr) :: h2 = c_null_ptr
         type(c_ptr) :: gpu = c_null_ptr !< GPU state (the GPU evaluator of the entries, HODLR device data), owned here
+        type(c_ptr) :: dist64 = c_null_ptr !< a format 1, 2, 3 or 5 matrix made with c_bpack_construct_init_distributed64: its layout, points and 64-bit callbacks (C_BPACK_wrapper.cpp), owned here
         DT, allocatable::xtrue(:,:), b_true(:,:) !< sparse verification vector and exact product retained for solve-error checks
         type(hobf), pointer::ho_bf => null()
         type(Hmat), pointer::h_mat => null()
@@ -837,6 +838,13 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         integer::RecLR_leaf !< bottom level operations in a recursive merge-based LR compression: SVD, RRQR, ACA, BACA
         real(kind=8):: near_para !< parameters used to determine whether two groups are nearfield or farfield pair
         real(kind=8):: knn_near_para !< parameters used to determine whether two groups are nearfield or farfield pair, used for knn search
+                                     !< (a point's candidates: the points of the leaf groups whose ancestors are all near its leaf's,
+                                     !< |c_P - c_Q| <= knn_near_para*(r_P + r_Q)/2).  With every leaf holding more than knn points,
+                                     !< knn_near_para = 6 is the most any points need: the lists are then exact (a point's k-th
+                                     !< neighbour lies within 2 r of its leaf's centre; 10 if a group's radius may exceed its
+                                     !< parent's).  The default 3 is exact on smoothly distributed points (about 2.4 needed for
+                                     !< leaves of 200 points in 3D) at far fewer candidates, but can miss the neighbours of a point
+                                     !< grouped across a gap with a distant cluster (up to 6 needed); below about 2.5 even smooth points lose neighbours.
         real(kind=8):: scale_factor !< parameters used to scale matrix entries
         integer::rmax !< maximum rank truncation
         integer:: elem_extract !< 1: use user-defined element extraction 0: use user-defined formula
@@ -941,7 +949,8 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
     !>**** quantities related to geometries, meshes, unknowns and points
     type mesh
         integer Nunk !< size of the matrix
-        logical :: distributed64 = .false. !< uses the distributed 64-bit ordering interface
+        logical :: distributed64 = .false. !< uses the distributed 64-bit ordering interface: no xyz, new2old
+                                           !< or old2new; the entry callbacks take tree indices (1-based)
         integer(c_int64_t) :: Nunk64 = 0
         integer(c_int64_t) :: Ninput_loc64 = 0
         integer(c_int64_t) :: Ninternal_loc64 = 0
@@ -955,6 +964,12 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         integer, allocatable:: old2new(:) !< index mapping from old ordering to new ordering
         integer, allocatable::pretree(:) !< dimension 2**Maxlevel containing box size of each leaf node
         integer, allocatable::nns(:, :) !< index (after permutation) of k-nearest neighbours for each point
+        !< (not allocated for a distributed64 matrix: each rank holds its own range's lists in the
+        !< state below, read with BPACK_knn_fetch, or BPACK_knn_stage and BPACK_knn_lookup)
+        type(c_ptr) :: dist64 = c_null_ptr !< (distributed64) the matrix's state (C_BPACK_wrapper.cpp; owned by
+                                           !< Bmatrix%dist64): its points' window, and with knn > 0 its lists'
+        integer, allocatable:: knn_edges(:) !< (distributed64) the points whose lists are staged (sorted, distinct)
+        integer, allocatable:: knn_rows(:, :) !< (distributed64) their lists, size(knn_edges) x knn
         type(basisgroup), allocatable:: basis_group(:)
     end type mesh
 

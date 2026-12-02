@@ -13,6 +13,7 @@
  *   emsurf_gpu.cu     block evaluators: EFIE and CFIE of RWG edges by
  *                     triangle pairs
  *   butterfly_gpu.cu  entry evaluators (C++) of a butterfly block
+ *   distributed64_gpu.cu  entry-list and block evaluators: a Gaussian
  *
  * The Python example (EXAMPLE/user_block_funcs_gp_gpu.py) shows the two
  * routes from Python: entry source text compiled with NVRTC, and an
@@ -72,6 +73,15 @@ void butterfly_gpu_register_dft_complex(void** bf, const double* x, int64_t m, c
 void butterfly_gpu_register_laplace_complex(void** bf, const double* rows_xyz, int64_t m, const double* cols_xyz,
                                             int64_t n);
 void butterfly_gpu_release(void);
+
+/* Distributed64_Test_Driver.cpp: exp(-|x - y|^2 / (2 length^2)) + nugget when
+ * the ids match (real, symmetric), the points from the driver's hash of their
+ * 1-based ids: as an entry-list evaluator, which computes the points from the
+ * ids, and as a block evaluator, which reads the coordinates the library
+ * passes.  (Its entry evaluator is rbf3d_gpu_register(bmat, 1, 1 + nugget,
+ * length).) */
+void distributed64_gpu_register_list(void** bmat, double length, double nugget);
+void distributed64_gpu_register_block(void** bmat, double length, double nugget);
 
 /* EMSURF_Driver.cpp: the EFIE (cfie_alpha == 1: complex symmetric) or CFIE
  * (not symmetric) entry of RWG edges, a block evaluator either way, from the
