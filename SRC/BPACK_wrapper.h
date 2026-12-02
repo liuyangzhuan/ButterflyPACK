@@ -88,8 +88,11 @@ void c_bpack_construct_init_tree_fortran(int* N, int* Ndim, int* Maxlevel, doubl
  * c_bpack_new2old and c_bpack_old2new refuse such a matrix
  * (c_bpack_get_distributed_layout64 holds its ordering), and
  * c_bpack_extractelement takes tree indices (its rows idxs..idxe hold the ids
- * the layout's internal_global_ids lists).  HODLR_use_gpu constructs with the
- * entries from the host (a GPU evaluator is refused).  The init sets option
+ * the layout's internal_global_ids lists).  With HODLR_use_gpu a GPU
+ * evaluator (bpack_gpu.h) works as with c_bpack_construct_init, its ids the
+ * 1-based ones minus one: each batch of the construction's evaluations gets
+ * the points of its blocks' rows and columns from their ranks; without one
+ * the GPU construction takes the entries from the host.  The init sets option
  * cpp to 1 (the callbacks are C ones).  c_bpack_delete of such a matrix is
  * collective (it frees the window).
  */

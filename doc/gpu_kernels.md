@@ -282,6 +282,19 @@ Gaussian-process kernel).
   `H2_use_gpu`, `H2_ID_proxy 2` keep; otherwise those levels sample on the
   host.
 
+## HODLR specifics
+
+- With a matrix made by the distributed64 API
+  (`c_bpack_construct_init_distributed64`), no rank holds every point. Each
+  batch of the construction's evaluations (a rank's low-rank blocks of a
+  level, its pieces of a block shared by several ranks, its dense leaves)
+  gets a device table of its blocks' rows and columns alone, fetched from
+  the ranks that hold them, and frees it when the batch ends; the
+  evaluator sees the same ids (the 1-based ids minus one) and coordinates
+  as with `c_bpack_construct_init`. `BPACK_TRACE=phase` prints the tables'
+  sizes and the device heap's peak
+  ([environment variables](environment_variables.md)).
+
 ## First use
 
 An evaluator's first call can be slow: the NVRTC compile of a source-text

@@ -30,6 +30,12 @@
 //   --api both|dist|legacy (both): one API alone keeps no copy of every point
 //     in the driver (dist), builds, multiplies, factors and solves, and prints
 //     the peak resident memory per rank (a weak-scaling memory check)
+//   --gpu_eval none|entry|source|list|block (none): with --hodlr_use_gpu 1,
+//     the GPU evaluator of the kernel both matrices register (a build with
+//     the GPU backends): entry, C++ (gpu/rbf3d_gpu.cu); source, the same as
+//     CUDA source text (NVRTC); list, an entry-list evaluator, and block, a
+//     block evaluator (gpu/distributed64_gpu.cu); none, the entries from the
+//     host
 // Exit code 1 when an exact check fails, the product is off by more than
 // 100 x tol_comp, or the distributed64 solve's |x - v| / |v| exceeds 10x the
 // legacy one's (+ 1e-12).
@@ -50,6 +56,9 @@
 #include <sys/resource.h>
 
 #include "dBPACK_wrapper.h"
+#ifdef BPACK_EXAMPLE_GPU
+#include "gpu/gpu_evaluators.h"
+#endif
 
 namespace {
 
@@ -84,6 +93,48 @@ struct Problem {
     else point(id, x);
   }
 };
+
+// --gpu_eval: the GPU evaluator of the kernel both matrices register
+std::string gpu_eval = "none";
+
+// the kernel as CUDA source text (--gpu_eval source): params l and nugget
+const char* kGaussianSource = R"(
+__device__ double bpack_entry(const double* x, long long i, const double* y, long long j,
+                              const double* params, int dim) {
+  double r2 = 0.0;
+  for (int d = 0; d < dim; ++d) r2 += (x[d] - y[d]) * (x[d] - y[d]);
+  return exp(-r2 / (2.0 * params[0] * params[0])) + (i == j ? params[1] : 0.0);
+}
+)";
+
+bool known_gpu_eval() {
+  return gpu_eval == "none" || gpu_eval == "entry" || gpu_eval == "source" || gpu_eval == "list" ||
+         gpu_eval == "block";
+}
+
+// the GPU evaluator --gpu_eval names, registered with a matrix after its
+// init and before its construction
+void register_gpu_evaluator(F2Cptr* bmat, const Problem& p) {
+  if (gpu_eval == "none") return;
+#ifdef BPACK_EXAMPLE_GPU
+  if (gpu_eval == "entry") {
+    rbf3d_gpu_register(bmat, 1.0, 1.0 + p.nugget, p.length);  // (exp(0) + nugget on the diagonal)
+  } else if (gpu_eval == "source") {
+    const double params[2] = {p.length, p.nugget};
+    const int nparams = 2, flags = BPACK_GPU_SYMMETRIC | BPACK_GPU_COORDINATES;
+    d_c_bpack_set_gpu_entry_source(bmat, kGaussianSource, params, &nparams, &flags);
+  } else if (gpu_eval == "list") {
+    distributed64_gpu_register_list(bmat, p.length, p.nugget);
+  } else if (gpu_eval == "block") {
+    distributed64_gpu_register_block(bmat, p.length, p.nugget);
+  }
+#else
+  (void)bmat;
+  (void)p;
+  std::cerr << "--gpu_eval " << gpu_eval << ": this build has no GPU evaluators (BPACK_EXAMPLE_GPU)" << std::endl;
+  MPI_Abort(MPI_COMM_WORLD, 2);
+#endif
+}
 
 // the rank that holds point `id` in the distributed64 input
 int input_owner(int64_t id, int size) {
@@ -268,7 +319,7 @@ int single_api_run(bool dist, Problem& problem, int nrhs, int argc, char** argv)
   if (rank == 0) {
     std::cout << "single-API run (" << (dist ? "distributed64" : "legacy") << "): format " << format_d
               << ", N " << n << ", " << size << " ranks, l " << problem.length << ", nugget "
-              << problem.nugget << ", tol_comp " << tol_comp << std::endl;
+              << problem.nugget << ", tol_comp " << tol_comp << ", GPU evaluator " << gpu_eval << std::endl;
   }
   d_c_bpack_printoption(&h.option, &h.ptree);
   const double rss_before = peak_rss_mb();
@@ -288,6 +339,7 @@ int single_api_run(bool dist, Problem& problem, int nrhs, int argc, char** argv)
                                            &bounds_provided, nullptr, &internal_local, &h.bmat, &h.option,
                                            &h.stats, &h.msh, &h.ker, &h.ptree);
     std::vector<double>().swap(points);
+    register_gpu_evaluator(&h.bmat, problem);
     d_c_bpack_construct_element_compute_distributed64(&h.bmat, &h.option, &h.stats, &h.msh, &h.ker,
                                                       &h.ptree, &entry64, &block64, &problem);
   } else {
@@ -297,6 +349,7 @@ int single_api_run(bool dist, Problem& problem, int nrhs, int argc, char** argv)
     d_c_bpack_construct_init(&npo, &dimension, problem.all.data(), nullptr, &nlevel, &tree,
                              permutation.data(), &local, &h.bmat, &h.option, &h.stats, &h.msh, &h.ker,
                              &h.ptree, nullptr, nullptr, &problem);
+    register_gpu_evaluator(&h.bmat, problem);
     d_c_bpack_construct_element_compute(&h.bmat, &h.option, &h.stats, &h.msh, &h.ker, &h.ptree,
                                         &legacy_entry, &legacy_block, &problem);
     int first = 0, count = 0, global = 0;
@@ -385,6 +438,12 @@ int main(int argc, char** argv) {
     if (std::strcmp(argv[a], "--kernel_length") == 0) problem.length = std::atof(argv[a + 1]);
     if (std::strcmp(argv[a], "--kernel_nugget") == 0) problem.nugget = std::atof(argv[a + 1]);
     if (std::strcmp(argv[a], "--rhs") == 0) nrhs = std::atoi(argv[a + 1]);
+    if (std::strcmp(argv[a], "--gpu_eval") == 0) gpu_eval = argv[a + 1];
+  }
+  if (!known_gpu_eval()) {
+    if (rank == 0) std::cerr << "--gpu_eval: none, entry, source, list or block" << std::endl;
+    MPI_Finalize();
+    return 2;
   }
   const int n = static_cast<int>(problem.n);
   if (api != "dist") {  // (the legacy API's callbacks take ids only)
@@ -414,7 +473,7 @@ int main(int argc, char** argv) {
     if (rank == 0) {
       std::cout << "distributed64 test: format " << format_d << ", N " << n << ", " << size
                 << " ranks, l " << problem.length << ", nugget " << problem.nugget << ", tol_comp "
-                << tol_comp << ", " << nrhs << " right-hand sides" << std::endl;
+                << tol_comp << ", " << nrhs << " right-hand sides, GPU evaluator " << gpu_eval << std::endl;
     }
     d_c_bpack_printoption(&dist.option, &dist.ptree);
 
@@ -428,6 +487,7 @@ int main(int argc, char** argv) {
                              permutation.data(), &legacy_local, &legacy.bmat, &legacy.option,
                              &legacy.stats, &legacy.msh, &legacy.ker, &legacy.ptree, nullptr, nullptr,
                              &problem);
+    register_gpu_evaluator(&legacy.bmat, problem);
     d_c_bpack_construct_element_compute(&legacy.bmat, &legacy.option, &legacy.stats, &legacy.msh,
                                         &legacy.ker, &legacy.ptree, &legacy_entry, &legacy_block,
                                         &problem);
@@ -452,6 +512,7 @@ int main(int argc, char** argv) {
                                            my_points.data(), &bounds_provided, nullptr, &internal_local,
                                            &dist.bmat, &dist.option, &dist.stats, &dist.msh, &dist.ker,
                                            &dist.ptree);
+    register_gpu_evaluator(&dist.bmat, problem);
     d_c_bpack_construct_element_compute_distributed64(&dist.bmat, &dist.option, &dist.stats, &dist.msh,
                                                       &dist.ker, &dist.ptree, &entry64, &block64,
                                                       &problem);

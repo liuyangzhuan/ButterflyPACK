@@ -427,6 +427,13 @@ struct FortranDistributed64 {
     double fetch_seconds = 0, callback_seconds = 0, seconds = 0;
   };
   mutable AdapterStats stats;
+  // the GPU HODLR construction's point fetches since the last report
+  // (c_bpack_dist64_fetch_points: one a batch of its evaluations)
+  struct PointStats {
+    int64_t calls = 0, points = 0, largest = 0, remote_points = 0, gets = 0;
+    double seconds = 0;
+  };
+  mutable PointStats point_stats;
 
   FortranDistributed64() = default;
   FortranDistributed64(const FortranDistributed64&) = delete;
@@ -450,6 +457,27 @@ struct FortranDistributed64 {
   }
   bool local(int64_t t) const { return t >= starts[layout.rank] && t <= ends[layout.rank]; }
 };
+
+// The records of tree indices first .. first + count - 1 (1-based), all of
+// rank `owner`'s range, into dst: MPI_Gets of plain doubles (each at most
+// INT_MAX doubles), completed by the caller's MPI_Win_flush_all; returns
+// their number
+int64_t get_records(const FortranDistributed64& d, int owner, int64_t first, int64_t count, double* dst) {
+  const int64_t max_records = std::numeric_limits<int>::max() / d.stride;
+  int64_t gets = 0;
+  while (count > 0) {
+    const int64_t take = std::min(count, max_records);
+    const int doubles = static_cast<int>(take * d.stride);
+    const MPI_Aint displacement =
+        static_cast<MPI_Aint>((first - d.starts[static_cast<size_t>(owner)]) * d.stride);
+    MPI_Get(dst, doubles, MPI_DOUBLE, owner, displacement, doubles, MPI_DOUBLE, d.window);
+    dst += take * d.stride;
+    first += take;
+    count -= take;
+    ++gets;
+  }
+  return gets;
+}
 
 bool fortran_distributed64_format(int format) {
   return format == 1 || format == 2 || format == 3 || format == 5;
@@ -566,7 +594,6 @@ void dist64_block_adapter(int* ninter, int* nallrows, int* nallcols,
   const double t_fetch = MPI_Wtime();
   if (!remote.empty()) {
     ++d->stats.fetching_calls;
-    const int64_t max_span = std::numeric_limits<int>::max() / d->stride;  // an MPI count
     struct Span {
       int owner;
       int64_t first, count;
@@ -579,10 +606,7 @@ void dist64_block_adapter(int* ninter, int* nallrows, int* nallcols,
       const int64_t last = d->ends[static_cast<size_t>(owner)];
       const int64_t first = remote[at];
       size_t end = at + 1;
-      while (end < remote.size() && remote[end] <= last && remote[end] - remote[end - 1] <= kGap &&
-             remote[end] - first < max_span) {
-        ++end;
-      }
+      while (end < remote.size() && remote[end] <= last && remote[end] - remote[end - 1] <= kGap) ++end;
       const int64_t count = remote[end - 1] - first + 1;
       for (size_t k = at; k < end; ++k) where[k] = records + static_cast<size_t>(remote[k] - first);
       spans.push_back(Span{owner, first, count, records});
@@ -591,14 +615,10 @@ void dist64_block_adapter(int* ninter, int* nallrows, int* nallcols,
     }
     fetched.resize(records * static_cast<size_t>(d->stride));
     for (const Span& span : spans) {
-      const int count = static_cast<int>(span.count * d->stride);
-      const MPI_Aint displacement =
-          static_cast<MPI_Aint>((span.first - d->starts[static_cast<size_t>(span.owner)]) * d->stride);
-      MPI_Get(fetched.data() + span.offset * static_cast<size_t>(d->stride), count, MPI_DOUBLE, span.owner,
-              displacement, count, MPI_DOUBLE, d->window);
+      d->stats.gets += get_records(*d, span.owner, span.first, span.count,
+                                   fetched.data() + span.offset * static_cast<size_t>(d->stride));
     }
     MPI_Win_flush_all(d->window);
-    d->stats.gets += static_cast<int64_t>(spans.size());
     d->stats.fetched_points += static_cast<int64_t>(records);
   }
   d->stats.fetch_seconds += MPI_Wtime() - t_fetch;
@@ -672,6 +692,27 @@ void report_adapter_stats(const FortranDistributed64& d, const char* when) {
     std::cout << out.str() << std::endl;
   }
   d.stats = FortranDistributed64::AdapterStats{};
+  // ... and the GPU HODLR construction's point fetches, when it made any
+  const FortranDistributed64::PointStats& q = d.point_stats;
+  constexpr int kPoint = 6;
+  const double mine[kPoint] = {static_cast<double>(q.calls), static_cast<double>(q.points),
+                               static_cast<double>(q.largest), static_cast<double>(q.remote_points),
+                               static_cast<double>(q.gets), q.seconds};
+  double plo[kPoint], psum[kPoint], phi[kPoint];
+  MPI_Reduce(mine, plo, kPoint, MPI_DOUBLE, MPI_MIN, 0, d.layout.comm);
+  MPI_Reduce(mine, psum, kPoint, MPI_DOUBLE, MPI_SUM, 0, d.layout.comm);
+  MPI_Reduce(mine, phi, kPoint, MPI_DOUBLE, MPI_MAX, 0, d.layout.comm);
+  if (d.layout.rank == 0 && phi[0] > 0) {
+    static const char* names[kPoint] = {"fetches", "points", "largest fetch", "remote points", "gets", "fetch s"};
+    std::ostringstream out;
+    out << "[dist64 gpu points] " << when << " (min / mean / max over " << d.layout.size << " ranks):";
+    for (int k = 0; k < kPoint; ++k) {
+      out << (k ? "; " : " ") << names[k] << " " << std::setprecision(4) << plo[k] << " / "
+          << psum[k] / d.layout.size << " / " << phi[k];
+    }
+    std::cout << out.str() << std::endl;
+  }
+  d.point_stats = FortranDistributed64::PointStats{};
 }
 
 std::vector<int> prefix_offsets(const std::vector<int>& counts, const char* caller) {
@@ -4264,6 +4305,82 @@ void c_bpack_logdet(C_DT* phase, C_RDT* logabsdet, F2Cptr* option, F2Cptr* bmat)
   }else{
 	c_bpack_logdet_fortran(phase, logabsdet, option, bmat);
   }
+}
+
+// The points of a distributed64 matrix for the GPU HODLR construction with a
+// GPU evaluator (BPACK_gpu_wrapper.cpp, c_bpack_hodlr_gpu_set_point_source):
+// the coordinates per point, and the ids (0-based, as GPU evaluators take
+// them) and coordinates of the points of nranges ranges of 0-based tree
+// indices [first[r], first[r] + count[r]), packed in range order.  This
+// rank's from its table, the others' by one MPI_Get per range and owner (the
+// batches' ranges are long; a block request's scattered indices take the
+// block adapter's spans).  Called from serial code, like the adapters.
+extern "C" int c_bpack_dist64_point_dimension(void* dist64) {
+#ifdef HAVE_MPI
+  return static_cast<const FortranDistributed64*>(dist64)->dimension;
+#else
+  (void)dist64;
+  return 0;
+#endif
+}
+
+extern "C" void c_bpack_dist64_fetch_points(void* dist64, int nranges, const int64_t* first, const int64_t* count,
+                                            int64_t* ids, double* xyz) {
+#ifdef HAVE_MPI
+  const auto* d = static_cast<const FortranDistributed64*>(dist64);
+  const double t0 = MPI_Wtime();
+  const int64_t n_global = d->layout.global_size;
+  const size_t stride = static_cast<size_t>(d->stride);
+  int64_t total = 0;
+  for (int r = 0; r < nranges; ++r) {
+    if (first[r] < 0 || count[r] < 0 || first[r] + count[r] > n_global) {
+      throw std::out_of_range("c_bpack_dist64_fetch_points: a range outside [0, N_global)");
+    }
+    total += count[r];
+  }
+  std::vector<double> records(static_cast<size_t>(total) * stride);
+  int64_t at = 0, remote = 0, gets = 0;
+  for (int r = 0; r < nranges; ++r) {
+    int64_t t = first[r] + 1;  // (1-based, the table's)
+    const int64_t end = t + count[r];
+    while (t < end) {
+      const int owner = d->owner(t);
+      const int64_t stop = std::min(end, d->ends[static_cast<size_t>(owner)] + 1);
+      double* dst = records.data() + static_cast<size_t>(at) * stride;
+      if (owner == d->layout.rank) {
+        std::copy_n(d->table + static_cast<size_t>(t - d->starts[static_cast<size_t>(owner)]) * stride,
+                    static_cast<size_t>(stop - t) * stride, dst);
+      } else {
+        gets += get_records(*d, owner, t, stop - t, dst);
+        remote += stop - t;
+      }
+      at += stop - t;
+      t = stop;
+    }
+  }
+  if (gets > 0) MPI_Win_flush_all(d->window);
+  const int dim = d->dimension;
+  for (int64_t k = 0; k < total; ++k) {
+    const double* rec = records.data() + static_cast<size_t>(k) * stride;
+    ids[k] = static_cast<int64_t>(rec[0]) - 1;
+    std::copy_n(rec + 1, dim, xyz + k * dim);
+  }
+  FortranDistributed64::PointStats& q = d->point_stats;
+  ++q.calls;
+  q.points += total;
+  q.largest = std::max(q.largest, total);
+  q.remote_points += remote;
+  q.gets += gets;
+  q.seconds += MPI_Wtime() - t0;
+#else
+  (void)dist64;
+  (void)nranges;
+  (void)first;
+  (void)count;
+  (void)ids;
+  (void)xyz;
+  throw std::logic_error("c_bpack_dist64_fetch_points: this library has no MPI");
+#endif
 }
 
 // (C_BPACK_Delete: a format 1, 2, 3 or 5 matrix made with

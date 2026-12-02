@@ -2173,6 +2173,7 @@ contains
 
       call MPI_ALLREDUCE(stats%rankmax_of_level(0:ho_bf1%Maxlevel), stats%rankmax_of_level_global(0:ho_bf1%Maxlevel), ho_bf1%Maxlevel + 1, MPI_INTEGER, MPI_MAX, ptree%Comm, ierr)
       if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) 'rankmax_of_level:', stats%rankmax_of_level_global
+      call HODLR_gpu_point_report(ho_bf1, option, ptree)
       if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) ''
       call MPI_ALLREDUCE(stats%Time_Fill, rtemp, 1, MPI_DOUBLE_PRECISION, MPI_MAX, ptree%Comm, ierr)
       if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) 'Total construction time:', rtemp, 'Seconds'
@@ -4267,6 +4268,39 @@ contains
             ' s (not in the construction time)'
       endif
    end subroutine HODLR_gpu_warm_up
+
+   !> BPACK_TRACE=phase, after the construction: the point tables the GPU
+   !> evaluator read (c_bpack_hodlr_gpu_point_stats; with a distributed64
+   !> matrix one per batch of evaluations, else the table of every point) and
+   !> the device heap's peak, min / mean / max over the ranks.  Collective.
+   subroutine HODLR_gpu_point_report(ho_bf1, option, ptree)
+      implicit none
+      type(hobf)::ho_bf1
+      type(Hoption)::option
+      type(proctree)::ptree
+      real(c_double) :: s(5), lo(5), hi(5), sm(5)
+      character(len=20), parameter :: names(5) = [character(len=20) :: 'tables', 'points', 'largest table MB', &
+                                                   'table s', 'device heap peak MB']
+      integer ierr, k
+
+      if (option%HODLR_use_gpu <= 0 .or. c_bpack_env_trace('phase'//c_null_char) == 0) return
+      s = 0
+      if (c_associated(ho_bf1%gpu)) call c_bpack_hodlr_gpu_point_stats(ho_bf1%gpu, s)
+      s(3) = s(3)/1d6
+      s(5) = s(5)/1d6
+      call MPI_ALLREDUCE(s, lo, 5, MPI_DOUBLE_PRECISION, MPI_MIN, ptree%Comm, ierr)
+      call MPI_ALLREDUCE(s, hi, 5, MPI_DOUBLE_PRECISION, MPI_MAX, ptree%Comm, ierr)
+      call MPI_ALLREDUCE(s, sm, 5, MPI_DOUBLE_PRECISION, MPI_SUM, ptree%Comm, ierr)
+      if (ptree%MyID == Main_ID) then
+         write (*, '(A,I0,A)', advance='no') ' [hodlr gpu points] construction (min / mean / max over ', &
+            ptree%nproc, ' ranks):'
+         do k = 1, 5
+            write (*, '(A,A,A,Es10.3,A,Es10.3,A,Es10.3)', advance='no') merge(' ', ';', k == 1), ' ', &
+               trim(names(k)), lo(k), ' /', sm(k)/ptree%nproc, ' /', hi(k)
+         enddo
+         write (*, *)
+      endif
+   end subroutine HODLR_gpu_point_report
 
    !> BPACK_CHECK=kernel: the GPU evaluator's entries against the
    !> application's (its CPU entry callback) on up to 32 x 32 entries of two

@@ -91,6 +91,7 @@ public:
     // 0: none) and the 0-based original indices (the global ids the
     // application's evaluator receives).
     void set_points(int64_t n, int dim, const double* xyz, const int64_t* ids) {
+        const auto t0 = std::chrono::steady_clock::now();
         Context::instance().activate();
         release_points();
         DeviceHeap& heap = DeviceHeap::instance();
@@ -108,19 +109,50 @@ public:
                        "HODLR GPU point ids");
         }
         n_points_ = n;
+        full_table_seconds_ = seconds_since(t0);
     }
-    // ... or only their count, for a construction whose entries all come from
-    // the host (a distributed64 matrix keeps no table of its points: a GPU
-    // evaluator, which reads the table, is refused on it)
-    void set_point_count(int64_t n) {
+    // ... or, for a matrix no rank holds all the points of (distributed64),
+    // where to fetch them: fetch(ctx, k, first, count, ids, xyz) fills the
+    // ids and the coordinates (dim per point) of the k ranges of point slots
+    // [first[r], first[r] + count[r]), packed in range order.  Each batch of
+    // the GPU evaluator's evaluations (a BACA run, an eval_dense call, the
+    // warm-up) then gets a table of the points of its blocks' rows and
+    // columns alone (stage_points), freed when the batch ends.  Entries from
+    // the host need none.
+    using PointFetchFn = void (*)(void* ctx, int nranges, const int64_t* first, const int64_t* count, int64_t* ids,
+                                  double* xyz);
+    void set_point_source(int64_t n, int dim, PointFetchFn fetch, void* ctx) {
+        if (fetch == nullptr) throw std::invalid_argument("HODLR GPU construction: no point source");
         Context::instance().activate();
         release_points();
-        dim_ = 0;
+        dim_ = std::max(dim, 0);
         n_points_ = n;
-        count_only_ = true;
+        fetch_ = fetch;
+        fetch_ctx_ = ctx;
     }
-    bool has_points() const { return ids_ != nullptr || count_only_; }
-    bool has_point_table() const { return ids_ != nullptr; }
+    bool has_points() const { return ids_ != nullptr || fetch_ != nullptr; }
+
+    // BPACK_TRACE=phase: out[0 .. 4] = the point tables made since the last
+    // call, their points, the bytes of the largest, the seconds making them
+    // (fetch and upload), and the device heap's peak bytes (since the arena
+    // was reserved); with the table of every point (set_points), that table.
+    // The counts restart.
+    void point_stats(double* out) {
+        const double per_point = static_cast<double>(sizeof(int64_t) + static_cast<size_t>(dim_) * sizeof(double));
+        if (ids_ != nullptr) {
+            out[0] = 1.0;
+            out[1] = static_cast<double>(n_points_);
+            out[2] = per_point * static_cast<double>(n_points_);
+            out[3] = full_table_seconds_;
+        } else {
+            out[0] = static_cast<double>(table_stats_.tables);
+            out[1] = static_cast<double>(table_stats_.points);
+            out[2] = per_point * static_cast<double>(table_stats_.largest);
+            out[3] = table_stats_.seconds;
+        }
+        out[4] = static_cast<double>(DeviceHeap::instance().peak());
+        table_stats_ = TableStats{};
+    }
 
     // A low-rank term U V^T (n x n, rows and columns in tree order) added to every entry the construction
     // takes from the host (host_fill), for the matrices whose entries are such a sum (c_bpack_set_entry_addend):
@@ -163,6 +195,14 @@ public:
         ctx.activate();
         const cudaStream_t stream = ctx.stream();
         DeviceHeap& heap = DeviceHeap::instance();
+        std::vector<std::pair<int64_t, int64_t>> ranges;
+        for (int b = 0; b < count; ++b) {
+            check_point_range(r0[b], m[b]);
+            check_point_range(c0[b], n[b]);
+            ranges.push_back({r0[b], r0[b] + m[b]});
+            ranges.push_back({c0[b], c0[b] + n[b]});
+        }
+        PointBatch pts = stage_points(std::move(ranges));
         int i = 0;
         while (i < count) {
             // a chunk of at most kChunkBytes (at least one block)
@@ -183,16 +223,14 @@ public:
                 T* d = reinterpret_cast<T*>(buf + at);
                 at += aligned(static_cast<size_t>(m[b]) * n[b] * sizeof(T));
                 dst.push_back(d);
-                check_point_range(r0[b], m[b]);
-                check_point_range(c0[b], n[b]);
-                evals.add({d, m[b], m[b], n[b], contiguous(r0[b]), contiguous(c0[b])}, m[b], n[b]);
+                evals.add({d, m[b], m[b], n[b], contiguous(pts.base(r0[b])), contiguous(pts.base(c0[b]))}, m[b], n[b]);
                 if (scale != 1.0) scales.add({d, m[b], d, m[b], nullptr, 0, m[b], n[b], T(scale), T(0.0)}, m[b], n[b]);
             }
             meta_.clear();
             evals.stage(meta_);
             scales.stage(meta_);
             char* md = meta_.upload(meta_device_, stream);
-            evaluator.eval<T>(evals.items, evals.device(md), evals.max_m, evals.max_n, md, points(), stream);
+            evaluator.eval<T>(evals.items, evals.device(md), evals.max_m, evals.max_n, md, pts.table, stream);
             launch_axpby(scales.device(md), scales.count(), scales.max_m, scales.max_n, stream);
             check_cuda(cudaStreamSynchronize(stream), "HODLR GPU dense leaves");
             for (int b = i; b < j; ++b) {
@@ -201,6 +239,7 @@ public:
             heap.free(buf);
             i = j;
         }
+        release_batch(pts);
         stats_.t_eval += seconds_since(t0);
     }
 
@@ -239,6 +278,19 @@ public:
             check_point_range(B.c0, B.n);
             B.sel_offset = sel_count;
             sel_count += static_cast<size_t>(B.r);
+        }
+        // (the GPU evaluator's points: the batch's rows and columns)
+        if (evaluator_ != nullptr) {
+            std::vector<std::pair<int64_t, int64_t>> ranges;
+            for (const Block& B : blocks_) {
+                ranges.push_back({B.r0, B.r0 + B.m});
+                ranges.push_back({B.c0, B.c0 + B.n});
+            }
+            baca_points_ = stage_points(std::move(ranges));
+            for (Block& B : blocks_) {
+                B.rs = baca_points_.base(B.r0);
+                B.cs = baca_points_.base(B.c0);
+            }
         }
         DeviceHeap& heap = DeviceHeap::instance();
         sel_rows_d_ = heap.alloc_resident<int>(std::max<size_t>(sel_count, 1) * sizeof(int));
@@ -319,7 +371,7 @@ public:
             const int r = B.r, k = B.rank;
             const size_t off_cols = meta_.append(B.sel_cols);
             const size_t off_rows = meta_.append(B.rows);
-            evc.add({B.c, B.m, B.m, r, contiguous(B.r0), listed(off_cols, B.c0)}, B.m, r);
+            evc.add({B.c, B.m, B.m, r, contiguous(B.rs), listed(off_cols, B.cs)}, B.m, r);
             if (scale_ != 1.0) scc.add({B.c, B.m, B.c, B.m, nullptr, 0, B.m, r, T(scale_), T(0.0)}, B.m, r);
             T* gcb = reinterpret_cast<T*>(gbuf + at);
             at += aligned(static_cast<size_t>(r) * std::max(k, 1) * sizeof(T));
@@ -336,15 +388,12 @@ public:
             }
             piv.add({B.c, B.m, 1, r, B.m, r, baca ? 0 : k, static_cast<int64_t>(off_rows), nullptr, B.work, B.norms,
                      B.perm, B.sel_rows_d});
-            evr.add({B.rp, r, r, B.n, fmm::gpu::IndexList{-1, static_cast<int>(B.r0), B.sel_rows_d},
-                     contiguous(B.c0)},
-                    r, B.n);
+            evr.add({B.rp, r, r, B.n, fmm::gpu::IndexList{-1, B.rs, B.sel_rows_d}, contiguous(B.cs)}, r, B.n);
             if (scale_ != 1.0) scr.add({B.rp, r, B.rp, r, nullptr, 0, r, B.n, T(scale_), T(0.0)}, r, B.n);
             if (baca) {
                 // J2 = the pivots of R; C = A(:, J2) - U V(:, J2); the next columns: pivots of R with J2 masked
                 piv_j2.add({B.rp, r, 0, r, B.n, r, 0, 0, nullptr, B.work, B.norms, B.perm, B.j2_d});
-                evc2.add({B.c, B.m, B.m, r, contiguous(B.r0), fmm::gpu::IndexList{-1, static_cast<int>(B.c0), B.j2_d}},
-                         B.m, r);
+                evc2.add({B.c, B.m, B.m, r, contiguous(B.rs), fmm::gpu::IndexList{-1, B.cs, B.j2_d}}, B.m, r);
                 T* g2 = reinterpret_cast<T*>(gbuf + at);
                 at += aligned(static_cast<size_t>(r) * std::max(k, 1) * sizeof(T));
                 if (k > 0) {
@@ -375,7 +424,7 @@ public:
         piv_next.stage(meta_);
         gcore.stage(meta_);
         char* md = meta_.upload(meta_device_, stream);
-        const fmm::gpu::PointTable pts = points();
+        const fmm::gpu::PointTable pts = baca_points_.table;
         const bool host = host_fn_ != nullptr;
         // (without a GPU evaluator each panel through the host: C = A(:, J), J
         // on the host already; R = A(I, :) and C = A(:, J2) after I and J2,
@@ -501,8 +550,8 @@ public:
             const int kc = static_cast<int>(B.knn_cols.size()), kr = static_cast<int>(B.knn_rows.size());
             const size_t off_c = meta_.append(B.knn_cols);
             const size_t off_r = meta_.append(B.knn_rows);
-            ev.add({B.ck, B.m, B.m, kc, contiguous(B.r0), listed(off_c, B.c0)}, B.m, kc);
-            ev.add({B.rk, kr, kr, B.n, listed(off_r, B.r0), contiguous(B.c0)}, kr, B.n);
+            ev.add({B.ck, B.m, B.m, kc, contiguous(B.rs), listed(off_c, B.cs)}, B.m, kc);
+            ev.add({B.rk, kr, kr, B.n, listed(off_r, B.rs), contiguous(B.cs)}, kr, B.n);
             if (scale_ != 1.0) {
                 sc.add({B.ck, B.m, B.ck, B.m, nullptr, 0, B.m, kc, T(scale_), T(0.0)}, B.m, kc);
                 sc.add({B.rk, kr, B.rk, kr, nullptr, 0, kr, B.n, T(scale_), T(0.0)}, kr, B.n);
@@ -525,7 +574,7 @@ public:
             host_fill(hp, stream);
         } else {
             entry_begin(stream);
-            evaluator_->eval<T>(ev.items, ev.device(md), ev.max_m, ev.max_n, md, points(), stream);
+            evaluator_->eval<T>(ev.items, ev.device(md), ev.max_m, ev.max_n, md, baca_points_.table, stream);
             launch_axpby(sc.device(md), sc.count(), sc.max_m, sc.max_n, stream);
             entry_end(stream);
         }
@@ -1549,6 +1598,7 @@ public:
             if (B.knn_store != nullptr) heap.free(B.knn_store);
         }
         blocks_.clear();
+        release_batch(baca_points_);
         if (sel_rows_d_ != nullptr) heap.free(sel_rows_d_);
         if (sel_cols_d_ != nullptr) heap.free(sel_cols_d_);
         if (sel_j2_d_ != nullptr) heap.free(sel_j2_d_);
@@ -1603,15 +1653,20 @@ public:
     // ... and the application's evaluator on up to 32 of the points
     // (fmm::gpu::Evaluator::warm_up, once per evaluator); its seconds
     double warm_up_evaluator(const fmm::gpu::Evaluator& evaluator) {
-        if (ids_ == nullptr || n_points_ <= 0) return 0.0;
+        if (!has_points() || n_points_ <= 0) return 0.0;
         Context& ctx = Context::instance();
         ctx.activate();
-        return evaluator.warm_up<T>(points(), static_cast<int>(std::min<int64_t>(n_points_, 32)), ctx.stream());
+        const int count = static_cast<int>(std::min<int64_t>(n_points_, 32));
+        PointBatch pts = stage_points({{0, count}});
+        const double seconds = evaluator.warm_up<T>(pts.table, count, ctx.stream());
+        release_batch(pts);
+        return seconds;
     }
 
 private:
     struct Block {
         int64_t r0 = 0, c0 = 0;  // first point slots of the rows and the columns
+        int rs = 0, cs = 0;       // ... in the batch's point table (baca_points_; the GPU evaluator's)
         int m = 0, n = 0, r = 0;  // sizes, panel width
         int cap = 0, rank = 0;
         T* u = nullptr;   // m x cap
@@ -2007,6 +2062,96 @@ private:
         return p;
     }
 
+    // The points one batch of the GPU evaluator's evaluations reads: with the
+    // table of every point (set_points) that table, a range's slots its own;
+    // with a point source (set_point_source) a table of the batch's ranges
+    // alone, merged and packed in order, base() giving the slot of a range's
+    // first point there
+    struct PointBatch {
+        fmm::gpu::PointTable table;
+        std::vector<int64_t> first, end;  // the merged ranges [first, end), ascending (none: the full table)
+        std::vector<int64_t> slot;        // the slot of each one's first point
+        double* xyz = nullptr;            // (the batch's own table, device)
+        int64_t* ids = nullptr;
+        int base(int64_t first_slot) const {
+            if (first.empty()) return static_cast<int>(first_slot);
+            const auto it = std::upper_bound(first.begin(), first.end(), first_slot);
+            const size_t k = static_cast<size_t>(it - first.begin());
+            if (k == 0 || first_slot >= end[k - 1]) {
+                throw std::logic_error("HODLR GPU construction: a range outside its batch's point table");
+            }
+            return static_cast<int>(slot[k - 1] + (first_slot - first[k - 1]));
+        }
+    };
+
+    // The table of the batch whose rows and columns are `ranges` ([first,
+    // end) of point slots), fetched and uploaded with a point source
+    PointBatch stage_points(std::vector<std::pair<int64_t, int64_t>> ranges) {
+        PointBatch batch;
+        if (ids_ != nullptr) {
+            batch.table = points();
+            return batch;
+        }
+        if (fetch_ == nullptr) throw std::logic_error("HODLR GPU construction: no points (c_bpack_hodlr_gpu_set_points)");
+        const auto t0 = std::chrono::steady_clock::now();
+        std::sort(ranges.begin(), ranges.end());
+        for (const auto& r : ranges) {
+            if (r.second <= r.first) continue;
+            if (!batch.end.empty() && r.first <= batch.end.back()) {
+                batch.end.back() = std::max(batch.end.back(), r.second);
+            } else {
+                batch.first.push_back(r.first);
+                batch.end.push_back(r.second);
+            }
+        }
+        const size_t nr = batch.first.size();
+        std::vector<int64_t> count(nr);
+        int64_t total = 0;
+        for (size_t k = 0; k < nr; ++k) {
+            batch.slot.push_back(total);
+            count[k] = batch.end[k] - batch.first[k];
+            total += count[k];
+        }
+        if (total > std::numeric_limits<int>::max()) {
+            throw std::overflow_error("HODLR GPU construction: a batch's point table exceeds INT_MAX points");
+        }
+        std::vector<int64_t> ids(static_cast<size_t>(std::max<int64_t>(total, 1)));
+        std::vector<double> xyz(static_cast<size_t>(std::max<int64_t>(total * dim_, 1)));
+        if (nr > 0) fetch_(fetch_ctx_, static_cast<int>(nr), batch.first.data(), count.data(), ids.data(), xyz.data());
+        Context::instance().activate();
+        DeviceHeap& heap = DeviceHeap::instance();
+        batch.ids = heap.alloc_resident<int64_t>(ids.size() * sizeof(int64_t));
+        batch.xyz = heap.alloc_resident<double>(xyz.size() * sizeof(double));
+        if (total > 0) {
+            check_cuda(cudaMemcpy(batch.ids, ids.data(), static_cast<size_t>(total) * sizeof(int64_t),
+                                  cudaMemcpyHostToDevice),
+                       "HODLR GPU batch point ids");
+            if (dim_ > 0) {
+                check_cuda(cudaMemcpy(batch.xyz, xyz.data(), static_cast<size_t>(total * dim_) * sizeof(double),
+                                      cudaMemcpyHostToDevice),
+                           "HODLR GPU batch points");
+            }
+        }
+        batch.table.xyz = dim_ > 0 ? batch.xyz : nullptr;
+        batch.table.ids = batch.ids;
+        batch.table.dim = dim_;
+        ++table_stats_.tables;
+        table_stats_.points += total;
+        table_stats_.largest = std::max(table_stats_.largest, total);
+        table_stats_.seconds += seconds_since(t0);
+        return batch;
+    }
+    void release_batch(PointBatch& batch) {
+        if (batch.ids != nullptr || batch.xyz != nullptr) {
+            Context::instance().activate();
+            // (stream ordered: the evaluations that read it were launched before)
+            DeviceHeap& heap = DeviceHeap::instance();
+            if (batch.ids != nullptr) heap.free(batch.ids);
+            if (batch.xyz != nullptr) heap.free(batch.xyz);
+        }
+        batch = PointBatch{};
+    }
+
     // capacity of U and V^T for `need` columns (the CPU's rule: double, at most min(m, n))
     void grow(Block& B, int need) {
         if (need <= B.cap) return;
@@ -2105,7 +2250,8 @@ private:
     }
 
     void release_points() {
-        count_only_ = false;
+        fetch_ = nullptr;
+        fetch_ctx_ = nullptr;
         if (ids_ == nullptr) {
             n_points_ = 0;
             return;
@@ -2123,7 +2269,14 @@ private:
     int64_t* ids_ = nullptr;
     int64_t n_points_ = 0;
     int dim_ = 0;
-    bool count_only_ = false;  // (set_point_count)
+    double full_table_seconds_ = 0.0;
+    PointFetchFn fetch_ = nullptr;  // (set_point_source)
+    void* fetch_ctx_ = nullptr;
+    PointBatch baca_points_;        // the BACA run's (begin() .. end())
+    struct TableStats {
+        int64_t tables = 0, points = 0, largest = 0;
+        double seconds = 0.0;
+    } table_stats_;
     const fmm::gpu::Evaluator* evaluator_ = nullptr;  // the application's (GpuState::evaluator)
     HostEntryFn host_fn_ = nullptr;                   // or the entries through the host (begin())
     void* host_ctx_ = nullptr;
