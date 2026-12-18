@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -68,14 +69,15 @@ public:
 
     ColorGpuDriver(Tree* tree, KernelType* kernel, const Options& options)
         : tree_(tree), kernel_(kernel), opt_(options) {
-        if (opt_.compress_factors != 0 && !factor_compression_built()) {
-            // nvCOMP is optional (bitcomp_api.hpp): without it the factors are kept whole
+        if (!factor_compression_built() && (opt_.compress_factors != 0 || tree_->partial_compress_records)) {
+            // nvCOMP is optional (bitcomp_api.hpp): without it the factors, and
+            // the F22 records of a partial factorization, are kept whole
             opt_.compress_factors = 0;
-            static bool told = false;
-            if (!told && color_gpu_enabled() && tree_->mpi_rank == 0) {
+            tree_->partial_compress_records = false;
+            static std::atomic<bool> told{false};
+            if (color_gpu_enabled() && tree_->mpi_rank == 0 && !told.exchange(true)) {
                 std::printf("  [gpu] H2_compress_factors needs a build with nvCOMP (TPL_H2_NVCOMP_LIBRARIES, "
                             "TPL_H2_NVCOMP_INCLUDE_DIRS): the factors are stored uncompressed\n");
-                told = true;
             }
         }
     }
