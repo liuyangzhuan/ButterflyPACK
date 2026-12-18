@@ -26,6 +26,24 @@ set(all_link_libs_c butterflypack mpi_dummy ${ZFP_LIB} ${MAGMA_LIB} ${LAPACK_LIB
 set(all_link_libs_s butterflypack mpi_dummy ${ZFP_LIB} ${MAGMA_LIB} ${LAPACK_LIB} ${BLAS_LIB} m)
 set(all_link_libs_cpp butterflypack mpi_dummy ${ZFP_LIB} ${MAGMA_LIB} ${LAPACK_LIB} ${BLAS_LIB} m)
 endif()
+
+# GPU evaluators of the examples' matrices (gpu/gpu_evaluators.h,
+# doc/gpu_kernels.md), compiled with the drivers that register them
+# (BPACK_EXAMPLE_GPU) when ButterflyPACK has its GPU backends.  The
+# drivers use the shared CUDA runtime, as the library does.
+if (enable_h2_gpu)
+  add_library(bpack_example_gpu OBJECT gpu/laplace3d_gpu.cu gpu/rbf3d_gpu.cu gpu/vie3d_gpu.cu gpu/emsurf_gpu.cu
+                                       gpu/butterfly_gpu.cu gpu/distributed64_gpu.cu)
+  set_target_properties(bpack_example_gpu PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
+endif()
+function(bpack_example_gpu_evaluators target)
+  if (enable_h2_gpu)
+    target_sources(${target} PRIVATE $<TARGET_OBJECTS:bpack_example_gpu>)
+    target_compile_definitions(${target} PRIVATE BPACK_EXAMPLE_GPU)
+    set_target_properties(${target} PROPERTIES CUDA_RUNTIME_LIBRARY Shared)
+  endif()
+endfunction()
+
 ########################################### single complex Fortran drivers
 
 set(FCEXM1 EMSURF_Driver_sp.f90 EMSURF_Module_sp.f90)
@@ -54,6 +72,19 @@ set(FZEXM3 EMSURF_Driver.f90 EMSURF_Module.f90)
 add_executable(ie3d ${FZEXM3})
 target_link_libraries(ie3d ${all_link_libs_z})
 add_dependencies(ie3d ie2deigen)
+
+# The C++ EMSURF driver drives MPI itself (mpi.h, MPI_Init_thread,
+# MPI_Allreduce, MPI_Comm_c2f) and bpack_inv_mult_check.hpp includes mpi.h,
+# so it only exists in an MPI build; MPI_DUMMY stubs the Fortran side only.
+if(enable_mpi)
+set(CZEXM3 EMSURF_Driver.cpp EMSURF_Module.f90 EMSURF_C_Bindings.f90)
+add_executable(cie3d ${CZEXM3})
+target_link_libraries(cie3d ${all_link_libs_z})
+bpack_example_gpu_evaluators(cie3d)
+set_target_properties(cie3d PROPERTIES
+  Fortran_MODULE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/cie3d_modules")
+install(TARGETS cie3d RUNTIME DESTINATION "${CMAKE_INSTALL_LIBDIR}/EXAMPLE")
+endif()
 
 set(FZEXM4 EMSURF_Eigen_Driver.f90 EMSURF_Module.f90)
 add_executable(ie3deigen ${FZEXM4})
@@ -264,12 +295,32 @@ add_executable(cvie3d_h2 ${CVIE3DH2})
 target_link_libraries(cvie3d_h2 ${all_link_libs_d})
 target_link_libraries(cvie3d_h2 ${all_link_libs_z})
 add_dependencies(cvie3d_h2 cvie3d)
+bpack_example_gpu_evaluators(cvie3d_h2)
 endif()
 
 if ((CMAKE_CXX_COMPILER_ID STREQUAL "GNU") OR (CMAKE_CXX_COMPILER_ID STREQUAL "PGI") OR (CMAKE_CXX_COMPILER_ID STREQUAL "Intel"))
 set(CLAPLACE3DH2 Laplace3D_H2Test_Driver.cpp)
 add_executable(claplace3d_h2 ${CLAPLACE3DH2})
 target_link_libraries(claplace3d_h2 ${all_link_libs_d})
+bpack_example_gpu_evaluators(claplace3d_h2)
+# the distributed64 API on formats 1, 2, 3 and 5 against the legacy API
+add_executable(cdistributed64_test Distributed64_Test_Driver.cpp)
+target_link_libraries(cdistributed64_test ${all_link_libs_d})
+bpack_example_gpu_evaluators(cdistributed64_test)
+endif()
+
+if ((CMAKE_CXX_COMPILER_ID STREQUAL "GNU") OR (CMAKE_CXX_COMPILER_ID STREQUAL "PGI") OR (CMAKE_CXX_COMPILER_ID STREQUAL "Intel"))
+set(CBUTTERFLY Butterfly_Driver.cpp)
+add_executable(cbutterfly ${CBUTTERFLY})
+target_link_libraries(cbutterfly ${all_link_libs_d})
+bpack_example_gpu_evaluators(cbutterfly)
+endif()
+
+if ((CMAKE_CXX_COMPILER_ID STREQUAL "GNU") OR (CMAKE_CXX_COMPILER_ID STREQUAL "PGI") OR (CMAKE_CXX_COMPILER_ID STREQUAL "Intel"))
+set(CRBF3DH2 RBF3D_H2Test_Driver.cpp)
+add_executable(crbf3d_h2 ${CRBF3DH2})
+target_link_libraries(crbf3d_h2 ${all_link_libs_d})
+bpack_example_gpu_evaluators(crbf3d_h2)
 endif()
 
 if ((CMAKE_CXX_COMPILER_ID STREQUAL "GNU") OR (CMAKE_CXX_COMPILER_ID STREQUAL "PGI") OR (CMAKE_CXX_COMPILER_ID STREQUAL "Intel"))
@@ -282,6 +333,26 @@ if ((CMAKE_CXX_COMPILER_ID STREQUAL "GNU") OR (CMAKE_CXX_COMPILER_ID STREQUAL "P
 set(CMATERN2DH2 Matern2D_H2Test_Driver.cpp)
 add_executable(cmatern2d_h2 ${CMATERN2DH2})
 target_link_libraries(cmatern2d_h2 ${all_link_libs_d})
+endif()
+
+# 2D volume integral equation H2 tests (Laplace; Helmholtz/Lippmann-Schwinger).  Their exact
+# matrix-vector product is an FFT convolution on the grid, so they need MPI FFTW (fftw3_mpi and
+# fftw3-mpi.h beside the FFTW library the build uses).
+if (enable_mpi AND enable_fftw AND ((CMAKE_CXX_COMPILER_ID STREQUAL "GNU") OR (CMAKE_CXX_COMPILER_ID STREQUAL "PGI") OR (CMAKE_CXX_COMPILER_ID STREQUAL "Intel")))
+list(GET FFTW_LIB 0 IE2D_FFTW_FIRST)
+get_filename_component(IE2D_FFTW_LIBDIR "${IE2D_FFTW_FIRST}" DIRECTORY)
+find_library(IE2D_FFTW_MPI_LIB NAMES fftw3_mpi HINTS "${IE2D_FFTW_LIBDIR}")
+find_path(IE2D_FFTW_MPI_INCLUDE NAMES fftw3-mpi.h HINTS "${IE2D_FFTW_LIBDIR}/../include")
+if (IE2D_FFTW_MPI_LIB AND IE2D_FFTW_MPI_INCLUDE)
+add_executable(claplace2d_h2 Laplace2D_H2Test_Driver.cpp)
+target_include_directories(claplace2d_h2 PRIVATE ${IE2D_FFTW_MPI_INCLUDE})
+target_link_libraries(claplace2d_h2 ${IE2D_FFTW_MPI_LIB} ${all_link_libs_d})
+add_executable(chelmholtz2d_h2 Helmholtz2D_H2Test_Driver.cpp)
+target_include_directories(chelmholtz2d_h2 PRIVATE ${IE2D_FFTW_MPI_INCLUDE})
+target_link_libraries(chelmholtz2d_h2 ${IE2D_FFTW_MPI_LIB} ${all_link_libs_z})
+else()
+message(STATUS "claplace2d_h2 and chelmholtz2d_h2 are not built: fftw3_mpi or fftw3-mpi.h was not found")
+endif()
 endif()
 
 
@@ -299,6 +370,7 @@ add_executable(cvie3d_t_so ${CVIE3DT})
 target_link_libraries(cvie3d_t_so ${all_link_libs_d})
 target_link_libraries(cvie3d_t_so ${all_link_libs_z})
 add_dependencies(cvie3d_t_so cvie3d_t)
+bpack_example_gpu_evaluators(cvie3d_t_so)
 endif()
 
 

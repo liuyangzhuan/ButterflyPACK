@@ -20,6 +20,7 @@
 #include "ButterflyPACK_config.fi"
 module BPACK_Solve_Mul
    use BPACK_DEFS
+   use BPACK_GPU
    use Bplus_compress
 
 contains
@@ -978,7 +979,8 @@ contains
       if (iter .eq. 0) itmax = ntotal
       if (itmax <= 0) itmax = max(1, ntotal)
 
-      restart = 30
+      restart = option%gmres_restart
+      if (restart <= 0) restart = 30
       if (present(restart_in)) restart = restart_in
       restart = max(1, min(restart, itmax))
       breakdown_tol = 1d-300
@@ -1658,8 +1660,13 @@ contains
       DT::we_local, we_sum, rerr_local, rerr_sum, err_local, err_sum, b_sum, x_sum,vtmp
       DT::ta_local, ta_sum, bmag_local, bmag_sum1, dumb_ali(6)
       DT::etha, rho, rho_local, amgis, amgis_local, ahpla, dum, dum_local, beta
-      real(kind=8)::bmag, rerr_last, breakdown_tol
+      real(kind=8)::bmag, rerr_last, breakdown_tol, rerr_bound
       integer::iter_last
+      !>**** TFQMR bounds the true residual by sqrt(m+1)*tau after m half-steps, so the
+      ! explicit residual (which costs one extra matvec on top of the two the recurrence
+      ! needs) is only required when that bound says convergence is possible; it is still
+      ! refreshed every resid_check_freq iterations so the reported history stays honest
+      integer, parameter::resid_check_freq = 5
       logical::breakdown
       character(len=128)::breakdown_reason
 
@@ -1841,7 +1848,11 @@ contains
          x = x + etha*d
 
          !  check if the result has converged.
-         if (mod(it, 1) == 0 .or. rerr < 1d0*err) then
+         rerr_bound = ta*sqrt(2d0*it + 1d0)/bmag
+         if (ptree%MyID == Main_ID .and. option%verbosity >= 0) then
+            print *, '# ofiter,bound:', it, rerr_bound
+         end if
+         if (rerr_bound <= err .or. mod(it, resid_check_freq) == 0) then
             call blackbox_MVP(Ndim, 'N',nn_loc_md,nn_loc_md,1,x,r,ker)
             r = bb - r
             rerr_local = dot_product(r(:,1), r(:,1))
@@ -1858,7 +1869,7 @@ contains
             iter_last = it
 
             if (ptree%MyID == Main_ID .and. option%verbosity >= 0) then
-               print *, '# ofiter,error:', it, rerr
+               print *, '# ofiter,error:', it, rerr, ' qmrbound:', ta*sqrt(2d0*it + 1d0)/bmag
                ! write(32,*)'# ofiter,error:',it,rerr ! iterations file
             end if
 
@@ -1927,9 +1938,9 @@ contains
          return
       endif
       iter = itmax
+      if (ptree%MyID == Main_ID) print *, 'Iterative solver is terminated without convergence!!!', it, err
 
-      print *, 'Iterative solver is terminated without convergence!!!', it, err
-      stop
+      deallocate(r0_initial, x_last)
 
       return
    end subroutine Ztfqmr_MD_usermatvec_precon_kernel
@@ -1994,7 +2005,7 @@ contains
       integer::i, j, ierr, nn_loc, nn_loc_MD(Ndim)
       DT, dimension(1:product(nn_loc_MD),1)::x, b
       DT, allocatable::V(:,:), Ax(:,:), b_prec(:,:), hess(:,:), givens_c(:), givens_s(:), g(:), y(:)
-      real(kind=8)::err, tol, rho, rho0, relres, wnorm, delta, breakdown_tol
+      real(kind=8)::err, tol, rho, rho0, relres, wnorm, delta, breakdown_tol, bnorm, true_res
       DT::x_sum, b_sum, vtmp, norm_local, norm_sum, dot_local, dot_sum, tmp
       logical::converged, happy_breakdown
       type(Hstat)::stats
@@ -2036,7 +2047,8 @@ contains
       if (iter .eq. 0) itmax = ntotal
       if (itmax <= 0) itmax = max(1, ntotal)
 
-      restart = 30
+      restart = option%gmres_restart
+      if (restart <= 0) restart = 30
       if (present(restart_in)) restart = restart_in
       restart = max(1, min(restart, itmax))
       breakdown_tol = 1d-300
@@ -2046,6 +2058,10 @@ contains
       allocate(g(restart+1), y(restart))
 
       call blackbox_precon_MVP(Ndim, 'N', nn_loc_MD, nn_loc_MD, 1, b, b_prec, ker)
+      ! ||b||, for the true residual ||b - A x|| / ||b|| at each restart (relres is the preconditioned one)
+      norm_local = dot_product(b(:,1), b(:,1))
+      call MPI_ALLREDUCE(norm_local, norm_sum, 1, MPI_DT, MPI_SUM, ptree%Comm, ierr)
+      bnorm = sqrt(abs(norm_sum))
 
       rho0 = 0d0
       relres = 1d0
@@ -2055,6 +2071,10 @@ contains
       do while (.not. converged .and. total_iter < itmax)
          call blackbox_MVP(Ndim, 'N', nn_loc_MD, nn_loc_MD, 1, x, Ax, ker)
          stats%Flop_Sol = stats%Flop_Sol + stats%Flop_Tmp
+         norm_local = dot_product(b(:,1) - Ax(:,1), b(:,1) - Ax(:,1))
+         call MPI_ALLREDUCE(norm_local, norm_sum, 1, MPI_DT, MPI_SUM, ptree%Comm, ierr)
+         true_res = 0d0
+         if (bnorm > 0d0) true_res = sqrt(abs(norm_sum))/bnorm
          call blackbox_precon_MVP(Ndim, 'N', nn_loc_MD, nn_loc_MD, 1, Ax, V(:,1:1), ker)
          V(:,1:1) = b_prec - V(:,1:1)
 
@@ -2072,7 +2092,7 @@ contains
 
          relres = rho/rho0
          if (ptree%MyID == Main_ID .and. option%verbosity >= 0) then
-            print *, '# of GMRES,error:', total_iter, relres, ' restart'
+            print *, '# of GMRES,error:', total_iter, relres, ' restart, true residual:', true_res
          end if
 
          if (relres < tol) then
@@ -3331,6 +3351,11 @@ contains
          call HSS_Inv_Mult(trans, Ns, num_vectors, Vin, Vout, bmat%hss_bf, ptree, option, stats)
       case (HMAT,BLR)
          call Hmat_Inv_Mult(trans, Ns, num_vectors, Vin, Vout, bmat%h_mat, ptree, option, stats)
+      case default
+         !>**** without this an unhandled format returned with Vout untouched, so
+         !> the caller worked on whatever the array held (format 7 reaches its
+         !> inverse through C_BPACK_Inv_Mult, which sends it to the C++ wrapper)
+         call BPACK_require(.false., 'BPACK_Inv_Mult: option%format has no Fortran inverse')
       end select
 
    end subroutine BPACK_Inv_Mult
@@ -3385,6 +3410,9 @@ contains
          endif
       case (HSS)
          call HSS_Mult(trans, Ns, num_vectors, Vin, Vout, bmat%hss_bf, ptree, option, stats)
+      case default
+         !>**** as BPACK_Inv_Mult above: no silent fall-through
+         call BPACK_require(.false., 'BPACK_Mult: option%format has no Fortran multiply')
       end select
 
    end subroutine BPACK_Mult
@@ -3417,11 +3445,13 @@ contains
    end subroutine BPACK_MD_Mult
 
 
-   subroutine HODLR_Sym_Leaf_Apply(block, X, xhead)
+   subroutine HODLR_Sym_Leaf_Apply(block, X, xhead, flop)
       implicit none
       type(matrixblock)::block
       DT::X(:, :)
       integer xhead, lo, hi, xoff, nrow, info
+      real(kind=8), optional :: flop  ! (inout: plus this apply's flops)
+      real(kind=8) :: fl
 
       lo = max(xhead, block%headm)
       hi = min(xhead + size(X, 1) - 1, block%headm + block%M - 1)
@@ -3429,21 +3459,28 @@ contains
       nrow = hi - lo + 1
       call assert(nrow == block%M, 'a symmetric HODLR leaf was split across block-row owners')
       xoff = lo - xhead + 1
-      call sytrsf90(block%fullmat, block%ipiv, X(xoff:xoff + nrow - 1, :), 'L', info)
+      fl = 0
+      call sytrsf90(block%fullmat, block%ipiv, X(xoff:xoff + nrow - 1, :), 'L', info, fl)
       call assert(info == 0, 'symmetric HODLR dense-leaf solve failed')
+      if (present(flop)) flop = flop + fl
    end subroutine HODLR_Sym_Leaf_Apply
 
-   subroutine HODLR_Sym_Node_Apply(fac, X, xhead, ptree)
+   !> Apply the correction of the node factor fac to the rows of X (ldx x
+   !> nrhs, first row xhead) that it covers
+   subroutine HODLR_Sym_Node_Apply(fac, X, ldx, nrhs, xhead, ptree, flop)
       implicit none
       type(hodlr_symfactor)::fac
       type(proctree)::ptree
-      DT::X(:, :)
-      integer xhead, nrhs, rank, lo, hi, qoff, xoff, nrow, ierr, info
+      integer ldx, nrhs
+      DT::X(ldx, *)
+      real(kind=8), optional :: flop  ! (inout: plus this rank's flops of the apply)
+      real(kind=8) :: fl, fsum
+      integer xhead, rank, lo, hi, qoff, xoff, nrow, ierr, info
       DT, allocatable::c0(:, :), c1(:, :), delta(:, :), gamma(:, :), y(:, :)
 
+      fsum = 0
       rank = fac%rank
       if (rank == 0) return
-      nrhs = size(X, 2)
       allocate(c0(rank, nrhs), c1(rank, nrhs), delta(rank, nrhs), gamma(rank, nrhs))
       allocate(y(2*rank, nrhs))
       c0 = 0
@@ -3451,24 +3488,26 @@ contains
 
       if (allocated(fac%Q0)) then
          lo = max(xhead, fac%head0)
-         hi = min(xhead + size(X, 1) - 1, fac%head0 + fac%nloc0 - 1)
+         hi = min(xhead + ldx - 1, fac%head0 + fac%nloc0 - 1)
          if (hi >= lo) then
             qoff = lo - fac%head0 + 1
             xoff = lo - xhead + 1
             nrow = hi - lo + 1
-            c0 = matmul(transpose(fac%Z0(qoff:qoff + nrow - 1, :)), &
-               X(xoff:xoff + nrow - 1, :))
+            call gemmf90(fac%Z0(qoff, 1), size(fac%Z0, 1), X(xoff, 1), ldx, c0, rank, 'T', 'N', &
+               rank, nrhs, nrow, BPACK_cone, BPACK_czero, flop=fl)
+            fsum = fsum + fl
          endif
       endif
       if (allocated(fac%Q1)) then
          lo = max(xhead, fac%head1)
-         hi = min(xhead + size(X, 1) - 1, fac%head1 + fac%nloc1 - 1)
+         hi = min(xhead + ldx - 1, fac%head1 + fac%nloc1 - 1)
          if (hi >= lo) then
             qoff = lo - fac%head1 + 1
             xoff = lo - xhead + 1
             nrow = hi - lo + 1
-            c1 = matmul(transpose(fac%Z1(qoff:qoff + nrow - 1, :)), &
-               X(xoff:xoff + nrow - 1, :))
+            call gemmf90(fac%Z1(qoff, 1), size(fac%Z1, 1), X(xoff, 1), ldx, c1, rank, 'T', 'N', &
+               rank, nrhs, nrow, BPACK_cone, BPACK_czero, flop=fl)
+            fsum = fsum + fl
          endif
       endif
       call MPI_ALLREDUCE(MPI_IN_PLACE, c0, rank*nrhs, MPI_DT, MPI_SUM, &
@@ -3478,11 +3517,18 @@ contains
 
       info = 0
       if (ptree%MyID == ptree%pgrp(fac%pgno)%head) then
-         delta = matmul(fac%G0, c1 - matmul(fac%G1, c0))
-         call getrsf90_info(fac%S, fac%ipiv, delta, 'N', info)
+         gamma = c1  ! (workspace: c1 - G1 c0)
+         call gemmf90(fac%G1, rank, c0, rank, gamma, rank, 'N', 'N', rank, nrhs, rank, -BPACK_cone, BPACK_cone, flop=fl)
+         fsum = fsum + fl
+         call gemmf90(fac%G0, rank, gamma, rank, delta, rank, 'N', 'N', rank, nrhs, rank, BPACK_cone, BPACK_czero, flop=fl)
+         fsum = fsum + fl
+         call getrsf90_info(fac%S, fac%ipiv, delta, 'N', info, fl)
+         fsum = fsum + fl
          if (info == 0) then
             delta = delta - c0
-            gamma = c1 + matmul(fac%G1, delta)
+            gamma = c1
+            call gemmf90(fac%G1, rank, delta, rank, gamma, rank, 'N', 'N', rank, nrhs, rank, BPACK_cone, BPACK_cone, flop=fl)
+            fsum = fsum + fl
             y(1:rank, :) = delta
             y(rank + 1:2*rank, :) = gamma
          endif
@@ -3492,36 +3538,83 @@ contains
       call MPI_BCAST(y, 2*rank*nrhs, MPI_DT, Main_ID, ptree%pgrp(fac%pgno)%Comm, ierr)
       if (allocated(fac%Q0)) then
          lo = max(xhead, fac%head0)
-         hi = min(xhead + size(X, 1) - 1, fac%head0 + fac%nloc0 - 1)
+         hi = min(xhead + ldx - 1, fac%head0 + fac%nloc0 - 1)
          if (hi >= lo) then
             qoff = lo - fac%head0 + 1
             xoff = lo - xhead + 1
             nrow = hi - lo + 1
-            X(xoff:xoff + nrow - 1, :) = X(xoff:xoff + nrow - 1, :) - &
-               matmul(fac%Q0(qoff:qoff + nrow - 1, :), y(rank + 1:2*rank, :))
+            call gemmf90(fac%Q0(qoff, 1), size(fac%Q0, 1), y(rank + 1, 1), 2*rank, X(xoff, 1), ldx, &
+               'N', 'N', nrow, nrhs, rank, -BPACK_cone, BPACK_cone, flop=fl)
+            fsum = fsum + fl
          endif
       endif
       if (allocated(fac%Q1)) then
          lo = max(xhead, fac%head1)
-         hi = min(xhead + size(X, 1) - 1, fac%head1 + fac%nloc1 - 1)
+         hi = min(xhead + ldx - 1, fac%head1 + fac%nloc1 - 1)
          if (hi >= lo) then
             qoff = lo - fac%head1 + 1
             xoff = lo - xhead + 1
             nrow = hi - lo + 1
-            X(xoff:xoff + nrow - 1, :) = X(xoff:xoff + nrow - 1, :) + &
-               matmul(fac%Q1(qoff:qoff + nrow - 1, :), y(1:rank, :))
+            call gemmf90(fac%Q1(qoff, 1), size(fac%Q1, 1), y(1, 1), 2*rank, X(xoff, 1), ldx, &
+               'N', 'N', nrow, nrhs, rank, BPACK_cone, BPACK_cone, flop=fl)
+            fsum = fsum + fl
          endif
       endif
       deallocate(c0, c1, delta, gamma, y)
+      if (present(flop)) flop = flop + fsum
    end subroutine HODLR_Sym_Node_Apply
 
-   subroutine HODLR_Sym_Inv_Apply(trans, Ns, num_vectors, Vin, Vout, ho_bf1, ptree)
+   !> Vout = A^{-1} Vin with the symmetric factors, on the GPU when they are
+   !> there; BPACK_CHECK=hodlr then compares with the CPU factors (which the
+   !> check keeps on the host)
+   subroutine HODLR_Sym_Inv_Apply(trans, Ns, num_vectors, Vin, Vout, ho_bf1, ptree, stats, mode)
+      implicit none
+      integer Ns, num_vectors, mode
+      DT::Vin(Ns, num_vectors), Vout(Ns, num_vectors)
+      character trans
+      type(hobf)::ho_bf1
+      type(proctree)::ptree
+      type(Hstat)::stats
+      DT, allocatable::Vref(:, :), Vgpu(:, :)
+      integer icheck, ncheck
+      character trans_check
+      character, parameter::check_trans(3) = ['N', 'T', 'C']
+      real(kind=8) :: flops, flops_check
+
+      if (mode > 0 .and. HODLR_gpu_sym_ready(ho_bf1)) then
+         call HODLR_gpu_Sym_Inv_Apply(trans, Ns, num_vectors, Vin, Vout, ho_bf1, mode, flops)
+         if (HODLR_gpu_check_level() > 0) then
+            allocate (Vref(Ns, num_vectors), Vgpu(Ns, num_vectors))
+            ncheck = 1
+            if (HODLR_gpu_check_level() >= 2 .and. trans == 'N') ncheck = 3
+            do icheck = 1, ncheck
+               trans_check = trans
+               if (icheck > 1) then
+                  trans_check = check_trans(icheck)
+                  call HODLR_gpu_Sym_Inv_Apply(trans_check, Ns, num_vectors, Vin, Vgpu, ho_bf1, mode, flops_check)
+               else
+                  Vgpu = Vout
+               endif
+               call HODLR_Sym_Inv_Apply_host(trans_check, Ns, num_vectors, Vin, Vref, ho_bf1, ptree, flops_check)
+               call HODLR_gpu_report('sym solve', trans_check, Ns, num_vectors, Vgpu, Vref, ptree)
+            enddo
+            deallocate (Vref, Vgpu)
+         endif
+         stats%Flop_Tmp = flops  ! (this rank's, as the unsymmetric HODLR_Inv_Apply_host counts them)
+         return
+      endif
+      call HODLR_Sym_Inv_Apply_host(trans, Ns, num_vectors, Vin, Vout, ho_bf1, ptree, flops)
+      stats%Flop_Tmp = flops
+   end subroutine HODLR_Sym_Inv_Apply
+
+   subroutine HODLR_Sym_Inv_Apply_host(trans, Ns, num_vectors, Vin, Vout, ho_bf1, ptree, flop)
       implicit none
       integer Ns, num_vectors, level, ii, pp, xhead
       DT::Vin(Ns, num_vectors), Vout(Ns, num_vectors)
       character trans
       type(hobf)::ho_bf1
       type(proctree)::ptree
+      real(kind=8) :: flop  ! (out: this rank's flops)
       type(matrixblock), pointer::rootblock, leafblock
 
       rootblock => ho_bf1%levels(1)%BP_inverse(1)%LL(1)%matrices_block(1)
@@ -3537,15 +3630,16 @@ contains
       Vout = Vin
 #endif
 
+      flop = 0
       level = ho_bf1%Maxlevel + 1
       do ii = ho_bf1%levels(level)%Bidxs, ho_bf1%levels(level)%Bidxe
          leafblock => ho_bf1%levels(level)%BP_inverse(ii)%LL(1)%matrices_block(1)
-         call HODLR_Sym_Leaf_Apply(leafblock, Vout, xhead)
+         call HODLR_Sym_Leaf_Apply(leafblock, Vout, xhead, flop)
       enddo
       do level = ho_bf1%Maxlevel, 1, -1
          do ii = ho_bf1%levels(level)%Bidxs, ho_bf1%levels(level)%Bidxe
             if (IOwnPgrp(ptree, ho_bf1%levels(level)%SymFactor(ii)%pgno)) then
-               call HODLR_Sym_Node_Apply(ho_bf1%levels(level)%SymFactor(ii), Vout, xhead, ptree)
+               call HODLR_Sym_Node_Apply(ho_bf1%levels(level)%SymFactor(ii), Vout, Ns, num_vectors, xhead, ptree, flop)
             endif
          enddo
       enddo
@@ -3553,7 +3647,7 @@ contains
 #if DAT==0 || DAT==2
       if (trans == 'C') Vout = conjg(Vout)
 #endif
-   end subroutine HODLR_Sym_Inv_Apply
+   end subroutine HODLR_Sym_Inv_Apply_host
 
 
    subroutine HODLR_Sym_Inv_Mult(trans, Ns, num_vectors, Vin, Vout, ho_bf1, ptree, option, stats)
@@ -3569,7 +3663,7 @@ contains
       type(Hoption)::option
       type(Hstat)::stats
 
-      call HODLR_Sym_Inv_Apply(trans, Ns, num_vectors, Vin, Vout, ho_bf1, ptree)
+      call HODLR_Sym_Inv_Apply(trans, Ns, num_vectors, Vin, Vout, ho_bf1, ptree, stats, option%HODLR_use_gpu)
       Vout = Vout*option%scale_factor
       if (option%IR_HODLR <= 0) return
 
@@ -3591,14 +3685,56 @@ contains
             if (residual_rel <= refine_tol) exit
             if (residual_rel >= previous_residual) exit
             previous_residual = residual_rel
-            call HODLR_Sym_Inv_Apply(trans, Ns, num_vectors, rhs, correction, ho_bf1, ptree)
+            call HODLR_Sym_Inv_Apply(trans, Ns, num_vectors, rhs, correction, ho_bf1, ptree, stats, option%HODLR_use_gpu)
             Vout = Vout + correction*option%scale_factor
          enddo
       endif
       deallocate(rhs, product, correction)
    end subroutine HODLR_Sym_Inv_Mult
 
-   subroutine HODLR_Inv_Apply(trans, Ns, num_vectors, Vin, Vout, ho_bf1, ptree, stats)
+   !> Vout = op(A)^{-1} Vin with the unsymmetric factors, on the GPU when they
+   !> are there; BPACK_CHECK=hodlr then compares with the CPU factors (which the
+   !> check keeps on the host)
+   subroutine HODLR_Inv_Apply(trans, Ns, num_vectors, Vin, Vout, ho_bf1, ptree, stats, mode)
+      implicit none
+      integer Ns, num_vectors, mode
+      DT::Vin(Ns, num_vectors), Vout(Ns, num_vectors)
+      character trans
+      type(hobf)::ho_bf1
+      type(proctree)::ptree
+      type(Hstat)::stats
+      DT, allocatable::Vref(:, :), Vgpu(:, :)
+      integer icheck, ncheck
+      character trans_check
+      character, parameter::check_trans(3) = ['N', 'T', 'C']
+      real(kind=8) :: flops, flops_check
+
+      if (mode > 0 .and. HODLR_gpu_unsym_ready(ho_bf1)) then
+         call HODLR_gpu_Inv_Apply_unsym(trans, Ns, num_vectors, Vin, Vout, ho_bf1, mode, flops)
+         if (HODLR_gpu_check_level() > 0) then
+            allocate (Vref(Ns, num_vectors), Vgpu(Ns, num_vectors))
+            ncheck = 1
+            if (HODLR_gpu_check_level() >= 2 .and. trans == 'N') ncheck = 3
+            do icheck = 1, ncheck
+               trans_check = trans
+               if (icheck > 1) then
+                  trans_check = check_trans(icheck)
+                  call HODLR_gpu_Inv_Apply_unsym(trans_check, Ns, num_vectors, Vin, Vgpu, ho_bf1, mode, flops_check)
+               else
+                  Vgpu = Vout
+               endif
+               call HODLR_Inv_Apply_host(trans_check, Ns, num_vectors, Vin, Vref, ho_bf1, ptree, stats)
+               call HODLR_gpu_report('unsym solve', trans_check, Ns, num_vectors, Vgpu, Vref, ptree)
+            enddo
+            deallocate (Vref, Vgpu)
+         endif
+         stats%Flop_Tmp = flops  ! (this rank's, as HODLR_Inv_Apply_host counts them)
+         return
+      endif
+      call HODLR_Inv_Apply_host(trans, Ns, num_vectors, Vin, Vout, ho_bf1, ptree, stats)
+   end subroutine HODLR_Inv_Apply
+
+   subroutine HODLR_Inv_Apply_host(trans, Ns, num_vectors, Vin, Vout, ho_bf1, ptree, stats)
 
 
 
@@ -3688,7 +3824,7 @@ contains
 
       return
 
-   end subroutine HODLR_Inv_Apply
+   end subroutine HODLR_Inv_Apply_host
 
 
    subroutine HODLR_Inv_Mult(trans, Ns, num_vectors, Vin, Vout, ho_bf1, ptree, option, stats)
@@ -3709,7 +3845,7 @@ contains
          return
       endif
 
-      call HODLR_Inv_Apply(trans, Ns, num_vectors, Vin, Vout, ho_bf1, ptree, stats)
+      call HODLR_Inv_Apply(trans, Ns, num_vectors, Vin, Vout, ho_bf1, ptree, stats, option%HODLR_use_gpu)
       Vout = Vout*option%scale_factor
       if (option%IR_HODLR <= 0) return
 
@@ -3731,7 +3867,7 @@ contains
             if (residual_rel <= refine_tol) exit
             if (residual_rel >= previous_residual) exit
             previous_residual = residual_rel
-            call HODLR_Inv_Apply(trans, Ns, num_vectors, rhs, correction, ho_bf1, ptree, stats)
+            call HODLR_Inv_Apply(trans, Ns, num_vectors, rhs, correction, ho_bf1, ptree, stats, option%HODLR_use_gpu)
             Vout = Vout + correction*option%scale_factor
          enddo
       endif
@@ -3786,7 +3922,7 @@ contains
 
    end subroutine HSS_Inv_Mult
 
-   subroutine HODLR_Mult(trans, Ns, num_vectors, level_start, level_end, Vin, Vout, ho_bf1, ptree, option, stats)
+   recursive subroutine HODLR_Mult(trans, Ns, num_vectors, level_start, level_end, Vin, Vout, ho_bf1, ptree, option, stats)
 
       implicit none
 
@@ -3811,6 +3947,43 @@ contains
       ! complex(kind=8)::Vin(:,:),Vout(:,:)
       DT::Vin(Ns, num_vectors), Vout(Ns, num_vectors)
       type(hobf)::ho_bf1
+      DT, allocatable::Vref(:, :), Vgpu(:, :)
+      integer use_gpu, icheck, ncheck, ierr
+      logical cpu_blocks
+      character trans_check
+      character, parameter::check_trans(3) = ['N', 'T', 'C']
+
+      ! the whole HODLR on the GPU (HODLR_use_gpu > 0); BPACK_CHECK=hodlr
+      ! compares it with this routine on the CPU, 2 also the transposed products
+      if (option%HODLR_use_gpu > 0 .and. level_start == 1 .and. level_end == ho_bf1%Maxlevel + 1 &
+          .and. c_associated(ho_bf1%gpu)) then
+         call HODLR_gpu_Mult(trans, Ns, num_vectors, Vin, Vout, ho_bf1, ptree, option, stats)
+         ! (the CPU product needs the forward blocks on every rank: a collective decision)
+         cpu_blocks = associated(ho_bf1%levels(1)%BP(1)%LL)
+         call MPI_ALLREDUCE(MPI_IN_PLACE, cpu_blocks, 1, MPI_LOGICAL, MPI_LAND, ptree%Comm, ierr)
+         if (HODLR_gpu_check_level() > 0 .and. cpu_blocks) then
+            allocate (Vref(Ns, num_vectors), Vgpu(Ns, num_vectors))
+            ncheck = 1
+            if (HODLR_gpu_check_level() >= 2 .and. trans == 'N') ncheck = 3
+            do icheck = 1, ncheck
+               trans_check = trans
+               if (icheck > 1) then
+                  trans_check = check_trans(icheck)
+                  call HODLR_gpu_Mult(trans_check, Ns, num_vectors, Vin, Vgpu, ho_bf1, ptree, option, stats)
+               else
+                  Vgpu = Vout
+               endif
+               use_gpu = option%HODLR_use_gpu
+               option%HODLR_use_gpu = 0
+               call HODLR_Mult(trans_check, Ns, num_vectors, level_start, level_end, Vin, Vref, ho_bf1, ptree, option, stats)
+               option%HODLR_use_gpu = use_gpu
+               call HODLR_gpu_report('mult', trans_check, Ns, num_vectors, Vgpu, Vref, ptree)
+            enddo
+            deallocate (Vref, Vgpu)
+         endif
+         return
+      endif
+      call HODLR_gpu_require_host(ho_bf1, 'HODLR_Mult on the CPU')
 
       idx_start_glo = ho_bf1%levels(1)%BP_inverse(1)%LL(1)%matrices_block(1)%N_p(ptree%MyID - ptree%pgrp(1)%head + 1, 1)
 
@@ -3843,6 +4016,12 @@ contains
 &Vin(idx_start_loc, 1), Ns, vec_new(idx_start_loc, 1), Ns, ctemp1, ctemp2)
                stats%Flop_Tmp = stats%Flop_Tmp + flops_gemm(idx_end_loc - idx_start_loc + 1, num_vectors, idx_end_loc - idx_start_loc + 1)
             else
+               ! BPACK_Factorization deletes the forward off-diagonal blocks
+               ! when ErrSol=0, precon=1 and IR_HODLR<=0, so a forward multiply
+               ! after a factorization in that configuration would read freed
+               ! blockplus structures (a segfault in Bplus_block_MVP_twoforward_dat).
+               call BPACK_require(associated(ho_bf1%levels(level)%BP(ii*2 - 1)%LL) .and. associated(ho_bf1%levels(level)%BP(ii*2)%LL), &
+&'HODLR_Mult: the forward blocks are gone. BPACK_Factorization frees them when ErrSol=0, precon=1 and IR_HODLR<=0, so this matrix cannot be multiplied once it has been factored. Multiply before factoring, or set ErrSol=1, precon>1 or IR_HODLR>0 to keep them.')
                call Bplus_block_MVP_twoforward_dat(ho_bf1, level, ii, trans_tmp, idx_end_loc - idx_start_loc + 1, num_vectors, Vin(idx_start_loc, 1), Ns, vec_new(idx_start_loc, 1), Ns, ctemp1, ctemp2, ptree, stats)
             endif
 
@@ -4519,6 +4698,7 @@ contains
       ! complex(kind=8)::Vin(:,:),Vout(:,:)
       DT::Vin(product(Ns), num_vectors), Vout(product(Ns), num_vectors)
       type(Hmat_md)::h_mat_md
+      logical, save:: md_struct_reported = .false.
 
       trans_tmp = trans
       if (trans == 'C') then
@@ -4532,6 +4712,15 @@ contains
    ! write(*,*)blocks%row_group,blocks%col_group,'nani', allocated(blocks%MiddleQTT(1)%core),size(blocks%MiddleQTT(1)%core)
 
 
+      if (option%verbosity >= 2) then
+         if (.not. md_struct_reported) then
+            md_struct_reported = .true.
+            call Bplus_MD_struct_diag(Ndim, h_mat_md%BP, ptree)
+            call Bplus_MD_rowgroup_diag(Ndim, h_mat_md%BP, ptree)
+         endif
+         call Bplus_MD_MVP_diag(h_mat_md%BP, ptree, stats, 0)
+      endif
+
       level_batch = max(1, option%htensor_mvp_level_batch)
       ll = 2
       do while (ll <= h_mat_md%BP%Lplus)
@@ -4543,6 +4732,8 @@ contains
          endif
          ll = ll_end + 1
       enddo
+
+      if (option%verbosity >= 2) call Bplus_MD_MVP_diag(h_mat_md%BP, ptree, stats, 1)
 
 
 

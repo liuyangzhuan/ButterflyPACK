@@ -805,17 +805,19 @@ contains
 
 
       !!!  rskip means that the first rskip columns/rows of matU/matV are not accounted for in normUV
+      !!!  inner_UV = 2 Re <U_old V_old, U_new V_new>_F = 2 Re sum_jk (u_j^H u_k) (v_j^H v_k), with UU = U_old^H U_new
+      !!!  and VV = V_old V_new^H = conj(v_j^H v_k)
       inner_UV = 0
       if (ruv-rskip > 0) then
          allocate (UU(ruv-rskip, rup))
          UU = 0
-         call gemmf77('T', 'N', ruv-rskip, rup, M, BPACK_cone, matU(1, rskip + 1), M, matU(1, ruv + 1), M, BPACK_czero, UU, ruv-rskip)
+         call gemmf77('C', 'N', ruv-rskip, rup, M, BPACK_cone, matU(1, rskip + 1), M, matU(1, ruv + 1), M, BPACK_czero, UU, ruv-rskip)
          allocate (VV(ruv-rskip, rup))
          VV = 0
-         call gemmf77('N', 'T', ruv-rskip, rup, N, BPACK_cone, matV(rskip+1,1), ldV, matV(ruv + 1, 1), ldV, BPACK_czero, VV, ruv-rskip)
+         call gemmf77('N', 'C', ruv-rskip, rup, N, BPACK_cone, matV(rskip+1,1), ldV, matV(ruv + 1, 1), ldV, BPACK_czero, VV, ruv-rskip)
          do j = 1, ruv-rskip
             do k = 1, rup
-               inner_UV = inner_UV + 2*dble(UU(j, k)*VV(j, k))
+               inner_UV = inner_UV + 2*dble(UU(j, k)*conjg(cmplx(VV(j, k), kind=8)))
             enddo
          enddo
          deallocate (UU)
@@ -1831,6 +1833,20 @@ contains
       end if
 #endif
    end subroutine assert
+
+   !> Stop the run (every rank) with msg unless statement holds, in every
+   !> build: for the checks of the user's settings and calls, which assert
+   !> skips in the builds with NDEBUG (Release)
+   subroutine BPACK_require(statement, msg)
+      logical::statement
+      character(*)::msg
+      integer ierr
+
+      if (statement) return
+      write (*, '(A)') msg
+      flush (6)
+      call MPI_Abort(MPI_COMM_WORLD, 1, ierr)
+   end subroutine BPACK_require
 
    function floor_safe(input)
       real(kind=8)::input
@@ -3342,12 +3358,67 @@ contains
       return
    end subroutine PIKSRT_DBLE_Multi
 
-! sort the first dimension of the array
+! sort the first dimension of the array: the rows by their first column,
+! stably (rows with equal keys keep their order).  A straight insertion sort
+! below 32 rows; above, a bottom-up merge sort of the row order, which gives
+! the same order in O(N log N) - the insertion sort's O(N^2) took 100 s for
+! one block of 190K rows in the EMSURF element extraction.
    subroutine PIKSRT_INT_Multi(N, M, ARR)
       implicit none
       integer j, i, N, M
       integer ARR(N, M)
       integer, allocatable::a(:)
+      integer, allocatable::idx(:), tmp(:), rows(:, :)
+      integer width, lo, mid, hi, ia, ib, k
+      if (N > 32) then
+         allocate (idx(N), tmp(N))
+         do i = 1, N
+            idx(i) = i
+         end do
+         width = 1
+         do while (width < N)
+            lo = 1
+            do while (lo <= N)
+               mid = min(lo + width - 1, N)
+               hi = min(lo + 2*width - 1, N)
+               if (mid < hi) then
+                  ia = lo
+                  ib = mid + 1
+                  k = lo
+                  do while (ia <= mid .and. ib <= hi)
+                     if (ARR(idx(ib), 1) < ARR(idx(ia), 1)) then
+                        tmp(k) = idx(ib)
+                        ib = ib + 1
+                     else
+                        tmp(k) = idx(ia)
+                        ia = ia + 1
+                     end if
+                     k = k + 1
+                  end do
+                  do while (ia <= mid)
+                     tmp(k) = idx(ia)
+                     ia = ia + 1
+                     k = k + 1
+                  end do
+                  do while (ib <= hi)
+                     tmp(k) = idx(ib)
+                     ib = ib + 1
+                     k = k + 1
+                  end do
+                  idx(lo:hi) = tmp(lo:hi)
+               end if
+               lo = lo + 2*width
+            end do
+            width = 2*width
+         end do
+         allocate (rows(N, M))
+         do i = 1, N
+            rows(i, :) = ARR(idx(i), :)
+         end do
+         ARR = rows
+         deallocate (idx, tmp, rows)
+         return
+      end if
       allocate (a(M))
       do j = 2, N
          a = ARR(j, :)
@@ -3383,6 +3454,30 @@ contains
          endif
       enddo
    end subroutine remove_dup_int
+
+   !>**** remove_dup_int for values that lie in 1..nmax: the same sorted,
+   !> distinct output, by marking instead of a real(8) sort of all nin
+   subroutine remove_dup_int_range(array, nin, nout, nmax)
+      implicit none
+      integer nin, nout, nmax
+      integer array(nin)
+      logical, allocatable :: seen(:)
+      integer ii
+
+      allocate (seen(nmax))
+      seen = .false.
+      do ii = 1, nin
+         seen(array(ii)) = .true.
+      enddo
+      nout = 0
+      do ii = 1, nmax
+         if (seen(ii)) then
+            nout = nout + 1
+            array(nout) = ii
+         endif
+      enddo
+      deallocate (seen)
+   end subroutine remove_dup_int_range
 
    subroutine binary_search(N, x, val, mid)
 
@@ -4387,8 +4482,7 @@ contains
                         nc(dim_i) = nc(dim_i)/2
                         nr(dim_i) = nr(dim_i)*2
                      else         ! otherwise double row increments
-                        write(*,*)'nc(dim_i) == 1 should not happen for GetLocalBlockRange_MD'
-                        stop
+                        call BPACK_require(.false., 'GetLocalBlockRange_MD: nc(dim_i) == 1 should not happen')
                      endif
                   endif
                enddo
@@ -4407,8 +4501,7 @@ contains
                         nr(dim_i) = nr(dim_i)/2
                         nc(dim_i) = nc(dim_i)*2
                      else
-                        write(*,*)'nr(dim_i) == 1 should not happen for GetLocalBlockRange_MD'
-                        stop
+                        call BPACK_require(.false., 'GetLocalBlockRange_MD: nr(dim_i) == 1 should not happen')
                      endif
                   endif
                enddo
@@ -4421,8 +4514,9 @@ contains
                idx_c(dim_i) = 0
                inc_c(dim_i) = 0
                nc(dim_i) = 0
-               write(*,*)'pgno1 should only have 1 rank in GetLocalBlockRange_MD'
-               stop
+               ! (an abort, not stop: the other ranks would wait for this one forever)
+               call BPACK_require(.false., 'GetLocalBlockRange_MD: a kernel-level block is shared by several ranks '// &
+                                  '(pgno1 should only have 1 rank): too many MPI ranks for the tree depth of this tensor')
             endif
          enddo
 
@@ -4438,7 +4532,7 @@ contains
 
 
 
-subroutine TensorUnfoldingReshape(Ndim,dims_ref_old,dims_ref_new,offsets_ref,ld_old,ld_new,data_in,trans_in,data_out,trans_out,loopnew)
+subroutine TensorUnfoldingReshape(Ndim,dims_ref_old,dims_ref_new,offsets_ref,ld_old,ld_new,data_in,trans_in,data_out,trans_out,loopnew,par)
    implicit none
    integer Ndim,loopnew
    integer dims_ref_old(Ndim),dims_ref_new(Ndim),offsets_ref(Ndim), idx_ref(Ndim), dims_new(Ndim-1),dims_new_scalar,idx_new_scalar,dims_old(Ndim-1),dims_old_scalar,idx_old_scalar
@@ -4450,6 +4544,9 @@ subroutine TensorUnfoldingReshape(Ndim,dims_ref_old,dims_ref_new,offsets_ref,ld_
    character::trans_in,trans_out
    DT::data_in(:,:)
    DT,allocatable::data_out(:,:)
+   logical, optional::par   !< .true.: the mode permutations may use the idle threads of an enclosing parallel region (large arrays only)
+   logical par_loc, fresh, old_is_lo, new_is_lo
+   integer, parameter::par_min = 65536   !< entries from which a permutation is spread over tasks
 
    i=0
    do dim_i=1,Ndim
@@ -4488,13 +4585,16 @@ subroutine TensorUnfoldingReshape(Ndim,dims_ref_old,dims_ref_new,offsets_ref,ld_
       out_dim2 = dims_new_scalar
    endif
 
+   fresh = .false.
    if(allocated(data_out))then
       if(size(data_out,1)/=out_dim1 .or. size(data_out,2)/=out_dim2)deallocate(data_out)
    endif
    if(.not. allocated(data_out))then
       allocate(data_out(out_dim1,out_dim2))
-      data_out=0
+      fresh = .true.   ! zeroed below only on the one path that may leave entries unwritten
    endif
+   par_loc = .false.
+   if(present(par)) par_loc = par .and. out_dim1*out_dim2 >= par_min
 
    if(ld_old==Ndim .and. ld_new==1 .and. trans_in=='T' .and. trans_out=='N' .and. loopnew==1 .and. &
       dims_ref_old(Ndim)==dims_ref_new(Ndim) .and. offsets_ref(Ndim)==0)then
@@ -4551,35 +4651,26 @@ subroutine TensorUnfoldingReshape(Ndim,dims_ref_old,dims_ref_new,offsets_ref,ld_
             suffix_size = suffix_size*dims_ref_old(i)
          enddo
 
-         do isuffix = 0, suffix_size - 1
-            do iprefix = 0, prefix_size - 1
-               do ihi = 1, nhi
-                  do ilo = 1, nlo
-                     if(ld_old==lo_dim)then
-                        old_scalar_fast = ilo
-                        old_col_fast = 1 + iprefix + prefix_size*((ihi - 1) + nhi*isuffix)
-                        new_scalar_fast = ihi
-                        new_col_fast = 1 + iprefix + prefix_size*((ilo - 1) + nlo*isuffix)
-                     else
-                        old_scalar_fast = ihi
-                        old_col_fast = 1 + iprefix + prefix_size*((ilo - 1) + nlo*isuffix)
-                        new_scalar_fast = ilo
-                        new_col_fast = 1 + iprefix + prefix_size*((ihi - 1) + nhi*isuffix)
-                     endif
-
-                     if(trans_out=='N' .and. trans_in=='N')then
-                        data_out(new_scalar_fast,new_col_fast) = data_in(old_scalar_fast,old_col_fast)
-                     else if(trans_out=='N' .and. trans_in=='T')then
-                        data_out(new_scalar_fast,new_col_fast) = data_in(old_col_fast,old_scalar_fast)
-                     else if(trans_out=='T' .and. trans_in=='N')then
-                        data_out(new_col_fast,new_scalar_fast) = data_in(old_scalar_fast,old_col_fast)
-                     else if(trans_out=='T' .and. trans_in=='T')then
-                        data_out(new_col_fast,new_scalar_fast) = data_in(old_col_fast,old_scalar_fast)
-                     endif
-                  enddo
+         old_is_lo = ld_old==lo_dim
+         if(par_loc)then
+#ifdef HAVE_TASKLOOP
+            !$omp taskloop default(shared) private(isuffix,iprefix) collapse(2) num_tasks(omp_get_num_threads())
+#endif
+            do isuffix = 0, suffix_size - 1
+               do iprefix = 0, prefix_size - 1
+                  call TensorUnfoldingReshape_adjacent_slab(isuffix,iprefix,nlo,nhi,prefix_size,old_is_lo,trans_in,trans_out,data_in,data_out)
                enddo
             enddo
-         enddo
+#ifdef HAVE_TASKLOOP
+            !$omp end taskloop
+#endif
+         else
+            do isuffix = 0, suffix_size - 1
+               do iprefix = 0, prefix_size - 1
+                  call TensorUnfoldingReshape_adjacent_slab(isuffix,iprefix,nlo,nhi,prefix_size,old_is_lo,trans_in,trans_out,data_in,data_out)
+               enddo
+            enddo
+         endif
          return
       endif
 
@@ -4601,37 +4692,26 @@ subroutine TensorUnfoldingReshape(Ndim,dims_ref_old,dims_ref_new,offsets_ref,ld_
             suffix_size = suffix_size*dims_ref_old(i)
          enddo
 
-         do isuffix = 0, suffix_size - 1
-            do imiddle = 0, middle_size - 1
-               do iprefix = 0, prefix_size - 1
-                  do ihi = 1, nhi
-                     do ilo = 1, nlo
-                        if(ld_new<ld_old)then
-                           old_scalar_fast = ihi
-                           old_col_fast = 1 + iprefix + prefix_size*((ilo - 1) + nlo*(imiddle + middle_size*isuffix))
-                           new_scalar_fast = ilo
-                           new_col_fast = 1 + iprefix + prefix_size*(imiddle + middle_size*((ihi - 1) + nhi*isuffix))
-                        else
-                           old_scalar_fast = ilo
-                           old_col_fast = 1 + iprefix + prefix_size*(imiddle + middle_size*((ihi - 1) + nhi*isuffix))
-                           new_scalar_fast = ihi
-                           new_col_fast = 1 + iprefix + prefix_size*((ilo - 1) + nlo*(imiddle + middle_size*isuffix))
-                        endif
-
-                        if(trans_out=='N' .and. trans_in=='N')then
-                           data_out(new_scalar_fast,new_col_fast) = data_in(old_scalar_fast,old_col_fast)
-                        else if(trans_out=='N' .and. trans_in=='T')then
-                           data_out(new_scalar_fast,new_col_fast) = data_in(old_col_fast,old_scalar_fast)
-                        else if(trans_out=='T' .and. trans_in=='N')then
-                           data_out(new_col_fast,new_scalar_fast) = data_in(old_scalar_fast,old_col_fast)
-                        else if(trans_out=='T' .and. trans_in=='T')then
-                           data_out(new_col_fast,new_scalar_fast) = data_in(old_col_fast,old_scalar_fast)
-                        endif
-                     enddo
-                  enddo
+         new_is_lo = ld_new<ld_old
+         if(par_loc)then
+#ifdef HAVE_TASKLOOP
+            !$omp taskloop default(shared) private(isuffix,imiddle) collapse(2) num_tasks(omp_get_num_threads())
+#endif
+            do isuffix = 0, suffix_size - 1
+               do imiddle = 0, middle_size - 1
+                  call TensorUnfoldingReshape_distant_slab(isuffix,imiddle,nlo,nhi,prefix_size,middle_size,new_is_lo,trans_in,trans_out,data_in,data_out)
                enddo
             enddo
-         enddo
+#ifdef HAVE_TASKLOOP
+            !$omp end taskloop
+#endif
+         else
+            do isuffix = 0, suffix_size - 1
+               do imiddle = 0, middle_size - 1
+                  call TensorUnfoldingReshape_distant_slab(isuffix,imiddle,nlo,nhi,prefix_size,middle_size,new_is_lo,trans_in,trans_out,data_in,data_out)
+               enddo
+            enddo
+         endif
          return
       endif
 
@@ -4699,6 +4779,7 @@ subroutine TensorUnfoldingReshape(Ndim,dims_ref_old,dims_ref_new,offsets_ref,ld_
             idx_ref(dim_i) = mod(tmp_idx,dims_new(pos_new)) + 1 + offsets_ref(dim_i)
             tmp_idx = tmp_idx/dims_new(pos_new)
          else
+      if(fresh) data_out=0   ! this loop runs over the old index set and may leave new entries untouched
             idx_ref(dim_i) = idx_new_scalar + offsets_ref(dim_i)
          endif
          enddo
@@ -4768,13 +4849,89 @@ subroutine TensorUnfoldingReshape(Ndim,dims_ref_old,dims_ref_new,offsets_ref,ld_
 
 end subroutine TensorUnfoldingReshape
 
+!>**** One (isuffix,iprefix) slab of TensorUnfoldingReshape's permutation of two adjacent modes (lo_dim, lo_dim+1)
+subroutine TensorUnfoldingReshape_adjacent_slab(isuffix,iprefix,nlo,nhi,prefix_size,old_is_lo,trans_in,trans_out,data_in,data_out)
+   implicit none
+   integer isuffix,iprefix,nlo,nhi,prefix_size
+   logical old_is_lo   !< the old leading (scalar) mode is the lower of the two
+   character::trans_in,trans_out
+   DT::data_in(:,:)
+   DT::data_out(:,:)
+   integer ihi,ilo,old_scalar_fast,new_scalar_fast,old_col_fast,new_col_fast
+   do ihi = 1, nhi
+      do ilo = 1, nlo
+         if(old_is_lo)then
+            old_scalar_fast = ilo
+            old_col_fast = 1 + iprefix + prefix_size*((ihi - 1) + nhi*isuffix)
+            new_scalar_fast = ihi
+            new_col_fast = 1 + iprefix + prefix_size*((ilo - 1) + nlo*isuffix)
+         else
+            old_scalar_fast = ihi
+            old_col_fast = 1 + iprefix + prefix_size*((ilo - 1) + nlo*isuffix)
+            new_scalar_fast = ilo
+            new_col_fast = 1 + iprefix + prefix_size*((ihi - 1) + nhi*isuffix)
+         endif
+         if(trans_out=='N' .and. trans_in=='N')then
+            data_out(new_scalar_fast,new_col_fast) = data_in(old_scalar_fast,old_col_fast)
+         else if(trans_out=='N' .and. trans_in=='T')then
+            data_out(new_scalar_fast,new_col_fast) = data_in(old_col_fast,old_scalar_fast)
+         else if(trans_out=='T' .and. trans_in=='N')then
+            data_out(new_col_fast,new_scalar_fast) = data_in(old_scalar_fast,old_col_fast)
+         else if(trans_out=='T' .and. trans_in=='T')then
+            data_out(new_col_fast,new_scalar_fast) = data_in(old_col_fast,old_scalar_fast)
+         endif
+      enddo
+   enddo
+end subroutine TensorUnfoldingReshape_adjacent_slab
 
+!>**** One (isuffix,imiddle) slab of TensorUnfoldingReshape's permutation of two non-adjacent modes (lo_dim, hi_dim)
+subroutine TensorUnfoldingReshape_distant_slab(isuffix,imiddle,nlo,nhi,prefix_size,middle_size,new_is_lo,trans_in,trans_out,data_in,data_out)
+   implicit none
+   integer isuffix,imiddle,nlo,nhi,prefix_size,middle_size
+   logical new_is_lo   !< the new leading (scalar) mode is the lower of the two
+   character::trans_in,trans_out
+   DT::data_in(:,:)
+   DT::data_out(:,:)
+   integer iprefix,ihi,ilo,old_scalar_fast,new_scalar_fast,old_col_fast,new_col_fast
+   do iprefix = 0, prefix_size - 1
+      do ihi = 1, nhi
+         do ilo = 1, nlo
+            if(new_is_lo)then
+               old_scalar_fast = ihi
+               old_col_fast = 1 + iprefix + prefix_size*((ilo - 1) + nlo*(imiddle + middle_size*isuffix))
+               new_scalar_fast = ilo
+               new_col_fast = 1 + iprefix + prefix_size*(imiddle + middle_size*((ihi - 1) + nhi*isuffix))
+            else
+               old_scalar_fast = ilo
+               old_col_fast = 1 + iprefix + prefix_size*(imiddle + middle_size*((ihi - 1) + nhi*isuffix))
+               new_scalar_fast = ihi
+               new_col_fast = 1 + iprefix + prefix_size*((ilo - 1) + nlo*(imiddle + middle_size*isuffix))
+            endif
+            if(trans_out=='N' .and. trans_in=='N')then
+               data_out(new_scalar_fast,new_col_fast) = data_in(old_scalar_fast,old_col_fast)
+            else if(trans_out=='N' .and. trans_in=='T')then
+               data_out(new_scalar_fast,new_col_fast) = data_in(old_col_fast,old_scalar_fast)
+            else if(trans_out=='T' .and. trans_in=='N')then
+               data_out(new_col_fast,new_scalar_fast) = data_in(old_scalar_fast,old_col_fast)
+            else if(trans_out=='T' .and. trans_in=='T')then
+               data_out(new_col_fast,new_scalar_fast) = data_in(old_col_fast,old_scalar_fast)
+            endif
+         enddo
+      enddo
+   enddo
+end subroutine TensorUnfoldingReshape_distant_slab
+
+
+!>**** Scatter one row sub-tensor's result (data_in, columns = front x rhs) into its box of the
+! full output data_out, which the caller owns and has already zeroed; entries outside the box
+! are not touched. Called from inside a task of BF_MD_block_mvp's row-side taskloop, so the
+! loops are spread over the team as tasks (a nested parallel do would run on one thread).
 subroutine TensorUnfoldingReshape_FinalScatter(Ndim,dims_ref_old,dims_ref_new,offsets_ref,data_in,data_out)
    implicit none
    integer Ndim
    integer dims_ref_old(Ndim),dims_ref_new(Ndim),offsets_ref(Ndim)
    DT::data_in(:,:)
-   DT,allocatable::data_out(:,:)
+   DT::data_out(:,:)
    integer idx_front(Ndim), stride_out(Ndim-1)
    integer dim_i, front, prod_front, rhs_old, rhs_out, in_col
    integer idx_old_scalar, out_row, base_out, carry_dim, out_dim1, out_dim2
@@ -4783,10 +4940,6 @@ subroutine TensorUnfoldingReshape_FinalScatter(Ndim,dims_ref_old,dims_ref_new,of
 
    out_dim1 = product(dims_ref_new(1:Ndim-1))
    out_dim2 = dims_ref_new(Ndim)
-   if(.not. allocated(data_out))then
-      allocate(data_out(out_dim1,out_dim2))
-      data_out=0
-   endif
 
    stride_out(1) = 1
    do dim_i=2,Ndim-1
@@ -4800,9 +4953,17 @@ subroutine TensorUnfoldingReshape_FinalScatter(Ndim,dims_ref_old,dims_ref_new,of
 
    full_front = all(offsets_ref(1:Ndim-2)==0) .and. all(dims_ref_old(1:Ndim-2)==dims_ref_new(1:Ndim-2))
    if(full_front)then
+#ifdef HAVE_TASKLOOP
+      !$omp taskgroup
+      !$omp taskloop default(shared) private(rhs_old,rhs_out,idx_old_scalar,base_out,in_col,front) collapse(2) grainsize(64)
+#else
+#ifdef HAVE_OPENMP
+      !$omp parallel do default(shared) private(rhs_old,rhs_out,idx_old_scalar,base_out,in_col,front) collapse(2) if(.not. omp_in_parallel())
+#endif
+#endif
       do rhs_old=1,dims_ref_old(Ndim)
-         rhs_out = rhs_old + offsets_ref(Ndim)
          do idx_old_scalar=1,dims_ref_old(Ndim-1)
+         rhs_out = rhs_old + offsets_ref(Ndim)
             base_out = 1 + (idx_old_scalar + offsets_ref(Ndim-1) - 1)*stride_out(Ndim-1)
             in_col = 1 + (rhs_old-1)*prod_front
             do front=1,prod_front
@@ -4810,6 +4971,14 @@ subroutine TensorUnfoldingReshape_FinalScatter(Ndim,dims_ref_old,dims_ref_new,of
             enddo
          enddo
       enddo
+#ifdef HAVE_TASKLOOP
+      !$omp end taskloop
+      !$omp end taskgroup
+#else
+#ifdef HAVE_OPENMP
+      !$omp end parallel do
+#endif
+#endif
       return
    endif
 
@@ -4829,9 +4998,17 @@ subroutine TensorUnfoldingReshape_FinalScatter(Ndim,dims_ref_old,dims_ref_new,of
       enddo
    enddo
 
+#ifdef HAVE_TASKLOOP
+   !$omp taskgroup
+   !$omp taskloop default(shared) private(rhs_old,rhs_out,front,base_out,in_col,idx_old_scalar,out_row) collapse(2) grainsize(64)
+#else
+#ifdef HAVE_OPENMP
+   !$omp parallel do default(shared) private(rhs_old,rhs_out,front,base_out,in_col,idx_old_scalar,out_row) collapse(2) if(.not. omp_in_parallel())
+#endif
+#endif
    do rhs_old=1,dims_ref_old(Ndim)
-      rhs_out = rhs_old + offsets_ref(Ndim)
       do front=1,prod_front
+      rhs_out = rhs_old + offsets_ref(Ndim)
          base_out = front_out(front)
 
          in_col = front + (rhs_old-1)*prod_front
@@ -4841,9 +5018,98 @@ subroutine TensorUnfoldingReshape_FinalScatter(Ndim,dims_ref_old,dims_ref_new,of
          enddo
       enddo
    enddo
+#ifdef HAVE_TASKLOOP
+   !$omp end taskloop
+   !$omp end taskgroup
+#else
+#ifdef HAVE_OPENMP
+   !$omp end parallel do
+#endif
+#endif
    deallocate(front_out)
 
 end subroutine TensorUnfoldingReshape_FinalScatter
+
+!>**** Mode-1 unfolding of a sub-tensor of data_in, written straight into the preallocated data_out.
+!> data_in(prod(dims_old),Nvec) holds Nvec tensors of extents dims_old(1:Ndim); the sub-tensor starts at offsets(1:Ndim)
+!> and has extents dims_new(1:Ndim). data_out(dims_new(1), prod(dims_new(2:Ndim))*Nvec) receives, for right-hand side rhs
+!> and tail index tail (column-major over dims_new(2:Ndim)), the contiguous run data_in(base:base+dims_new(1)-1, rhs) in
+!> column tail + (rhs-1)*prod(dims_new(2:Ndim)). Every element of data_out is written, so it need not be zeroed.
+!> par=.true. spreads the runs over tasks so the idle threads of an enclosing parallel region take part; the caller
+!> keeps small sub-tensors serial so that their data stays in the cache of the thread that consumes it next.
+subroutine TensorUnfoldingReshape_InitGather(Ndim,dims_old,dims_new,offsets,Nvec,data_in,data_out,par)
+   implicit none
+   integer Ndim, Nvec
+   integer dims_old(Ndim), dims_new(Ndim), offsets(Ndim)
+   DT::data_in(:,:)
+   DT::data_out(:,:)
+   logical par
+   integer stride_old(Ndim)
+   integer n1, tail_prod, rhs, tail, i, j, old_base, dim_i, tmp_idx, idx
+   integer, allocatable::tail_base(:)
+
+   stride_old(1) = 1
+   do dim_i=2,Ndim
+      stride_old(dim_i) = stride_old(dim_i-1)*dims_old(dim_i-1)
+   enddo
+   n1 = dims_new(1)
+   tail_prod = 1
+   do dim_i=2,Ndim
+      tail_prod = tail_prod*dims_new(dim_i)
+   enddo
+
+   ! source position of each tail's run (one per column of a right-hand side)
+   allocate(tail_base(tail_prod))
+   do tail=1,tail_prod
+      tmp_idx = tail - 1
+      old_base = 1 + offsets(1)
+      do dim_i=2,Ndim
+         idx = mod(tmp_idx,dims_new(dim_i)) + 1
+         tmp_idx = tmp_idx/dims_new(dim_i)
+         old_base = old_base + (idx + offsets(dim_i) - 1)*stride_old(dim_i)
+      enddo
+      tail_base(tail) = old_base
+   enddo
+
+   if(par)then
+#ifdef HAVE_TASKLOOP
+      !$omp taskgroup
+      !$omp taskloop default(shared) private(rhs,tail,i,j) collapse(2) grainsize(64)
+#else
+#ifdef HAVE_OPENMP
+      !$omp parallel do default(shared) private(rhs,tail,i,j) collapse(2) if(.not. omp_in_parallel())
+#endif
+#endif
+      do rhs=1,Nvec
+         do tail=1,tail_prod
+            j = tail + (rhs - 1)*tail_prod
+            do i=1,n1
+               data_out(i,j) = data_in(tail_base(tail) + i - 1,rhs)
+            enddo
+         enddo
+      enddo
+#ifdef HAVE_TASKLOOP
+      !$omp end taskloop
+      !$omp end taskgroup
+#else
+#ifdef HAVE_OPENMP
+      !$omp end parallel do
+#endif
+#endif
+   else
+      do rhs=1,Nvec
+         do tail=1,tail_prod
+            j = tail + (rhs - 1)*tail_prod
+            do i=1,n1
+               data_out(i,j) = data_in(tail_base(tail) + i - 1,rhs)
+            enddo
+         enddo
+      enddo
+   endif
+   deallocate(tail_base)
+
+end subroutine TensorUnfoldingReshape_InitGather
+
 
 
 
@@ -5213,6 +5479,16 @@ end subroutine TensorPermute
                call blacs_gridmap_wrp(ptree%pgrp(group)%ctxt, pmap, nprow, nprow, npcol)
                deallocate (pmap)
 
+               if (nproc == 1) then
+                  ! One process: the 1D, 1D-column and head grids are this same 1x1 grid, so they share
+                  ! its context (delete_proctree exits it once).  Each BLACS grid holds four communicators
+                  ! and MPICH allows about 4096 a process: hundreds of one-rank matrices on a rank (the
+                  ! sequential H2 fronts of a sparse solver) otherwise run out of them.
+                  ptree%pgrp(group)%ctxt1D = ptree%pgrp(group)%ctxt
+                  ptree%pgrp(group)%ctxt1DCol = ptree%pgrp(group)%ctxt
+                  ptree%pgrp(group)%ctxt_head = ptree%pgrp(group)%ctxt
+               else
+
                ! the context involving 1D grids non-cyclic row
                allocate (pmap(nproc, 1))
                do kk = 1, nproc
@@ -5238,6 +5514,8 @@ end subroutine TensorPermute
                pmap=0
                call blacs_gridmap_wrp(ptree%pgrp(group)%ctxt_head, pmap, 1, 1, 1)
                deallocate (pmap)
+
+               endif
 
                ! call MPI_barrier(ptree%pgrp(group)%Comm,ierr)
 
@@ -5997,22 +6275,19 @@ end subroutine TensorPermute
       nb1Dc = N
       nb1Dr = ceiling_safe(M/dble(nproc))
       allocate (M_p_1D(nproc, 2))
-      do ii = 1, nproc
-         M_p_1D(ii, 1) = (ii - 1)*nb1Dr + 1
-         M_p_1D(ii, 2) = ii*nb1Dr
+      do ii = 1, nproc ! with M small against nproc the last processes hold no row: (M+1,M)
+         M_p_1D(ii, 1) = min((ii - 1)*nb1Dr, M) + 1
+         M_p_1D(ii, 2) = min(ii*nb1Dr, M)
       enddo
-      M_p_1D(nproc, 2) = M
       jj = ptree%myid - ptree%pgrp(pgno_o)%head + 1
       myArows = M_p_1D(jj, 2) - M_p_1D(jj, 1) + 1
       myAcols = N
       call descinit_wp(desc1D, M, N, nb1Dr, nb1Dc, 0, 0, ctxt1D, max(myArows, 1), info)
 ! write(*,*)ptree%MyID,M,N,myArows,myAcols,'1D',nproc
-      ld=0
-      if (myArows > 0 .and. myAcols > 0) then
-         allocate (dat_1D(max(1,myArows), max(1,myAcols)))
-         ld = max(1,myArows)
-         dat_1D = 0
-      endif
+      ! allocated also where this process holds no row: pgemr2df90 takes its shape
+      ld = max(1,myArows)
+      allocate (dat_1D(ld, max(1,myAcols)))
+      dat_1D = 0
       ctxt = ptree%pgrp(pgno_o)%ctxt
       call blacs_gridinfo_wrp(ctxt, nprow, npcol, myrow, mycol)
       if (myrow /= -1 .and. mycol /= -1) then
@@ -6029,7 +6304,7 @@ end subroutine TensorPermute
       call pgemr2df90(M, N, dat_1D, 1, 1, desc1D, dat_o, 1, 1, desc2D, ctxt1DCol)
 
       deallocate (M_p_1D)
-      if (allocated(dat_1D)) deallocate (dat_1D)
+      deallocate (dat_1D)
 
    end subroutine Redistribute1Dto2D
 
@@ -6057,22 +6332,19 @@ end subroutine TensorPermute
       nb1Dc = N
       nb1Dr = ceiling_safe(M/dble(nproc))
       allocate (M_p_1D(nproc, 2))
-      do ii = 1, nproc
-         M_p_1D(ii, 1) = (ii - 1)*nb1Dr + 1
-         M_p_1D(ii, 2) = ii*nb1Dr
+      do ii = 1, nproc ! with M small against nproc the last processes hold no row: (M+1,M)
+         M_p_1D(ii, 1) = min((ii - 1)*nb1Dr, M) + 1
+         M_p_1D(ii, 2) = min(ii*nb1Dr, M)
       enddo
-      M_p_1D(nproc, 2) = M
       jj = ptree%myid - ptree%pgrp(pgno_i)%head + 1
       myArows = M_p_1D(jj, 2) - M_p_1D(jj, 1) + 1
       myAcols = N
       call descinit_wp(desc1D, M, N, nb1Dr, nb1Dc, 0, 0, ctxt1D, max(myArows, 1), info)
 ! write(*,*)ptree%MyID,M,N,myArows,myAcols,'1D',nproc
-      ld=0
-      if (myArows > 0 .and. myAcols > 0) then
-         allocate (dat_1D(max(1,myArows), max(1,myAcols)))
-         ld = max(1,myArows)
-         dat_1D = 0
-      endif
+      ! allocated also where this process holds no row: pgemr2df90 takes its shape
+      ld = max(1,myArows)
+      allocate (dat_1D(ld, max(1,myAcols)))
+      dat_1D = 0
 
       ctxt = ptree%pgrp(pgno_i)%ctxt
       call blacs_gridinfo_wrp(ctxt, nprow, npcol, myrow, mycol)
@@ -6092,7 +6364,7 @@ end subroutine TensorPermute
       call Redistribute1Dto1D(dat_1D, ld, M_p_1D, head_i, pgno_i, dat_o, size(dat_o,1), M_p_o, head_o, pgno_o, N, ptree)
 
       deallocate (M_p_1D)
-      if (allocated(dat_1D)) deallocate (dat_1D)
+      deallocate (dat_1D)
 
    end subroutine Redistribute2Dto1D
 
@@ -6289,6 +6561,14 @@ end subroutine TensorPermute
 
 
 
+
+! number of blocks stored in matrices_block of one layer of a Bplus: all Nbound blocks, or only the Nbound_loc blocks owned by this process
+   integer function BP_nblk(L)
+      implicit none
+      type(onelplus)::L
+      BP_nblk = L%Nbound
+      if (L%Nbound_loc >= 0) BP_nblk = L%Nbound_loc
+   end function BP_nblk
 
 ! get the level (indexed from 1) of a node in a tree. gno is the node number starting from root (1). Note that the process tree levels are indexed from 1, the basis_group levels are indexed from 0
    integer function GetTreelevel(gno)

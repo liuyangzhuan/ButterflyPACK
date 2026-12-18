@@ -46,6 +46,31 @@ interface
       use iso_c_binding
       type(c_ptr), value :: h2_ptr
    end subroutine c_bpack_h2_delete
+
+   !>**** Frees the distributed64 state of a format 1, 2, 3 or 5 matrix (Bmatrix%dist64)
+   subroutine c_bpack_dist64_delete(dist64_ptr) bind(c, name="c_bpack_dist64_delete")
+      use iso_c_binding
+      type(c_ptr), value :: dist64_ptr
+   end subroutine c_bpack_dist64_delete
+
+   !>**** The C++ wrapper applies an H2 matrix (format 7), which BPACK_Inv_Mult
+   !> and BPACK_Mult have no case for.  These two catch, so a failure does not
+   !> unwind through the Fortran frame that called them.
+   subroutine c_bpack_h2_inv_mult(trans, xin, xout, Ninloc, Noutloc, Ncol, bmat, option, stats, ptree) bind(c, name="c_bpack_h2_inv_mult")
+      use iso_c_binding
+      character(kind=c_char) :: trans(*)
+      DT :: xin(*), xout(*)
+      integer(c_int) :: Ninloc, Noutloc, Ncol
+      type(c_ptr) :: bmat, option, stats, ptree
+   end subroutine c_bpack_h2_inv_mult
+
+   subroutine c_bpack_h2_mult(trans, xin, xout, Ninloc, Noutloc, Ncol, bmat, option, stats, ptree) bind(c, name="c_bpack_h2_mult")
+      use iso_c_binding
+      character(kind=c_char) :: trans(*)
+      DT :: xin(*), xout(*)
+      integer(c_int) :: Ninloc, Noutloc, Ncol
+      type(c_ptr) :: bmat, option, stats, ptree
+   end subroutine c_bpack_h2_mult
 end interface
 
 contains
@@ -383,8 +408,68 @@ contains
          val_d = stats%Flop_C_Mult
          valid_opt = 1
       endif
+      if (trim(str) == 'Time_BF_MVP_Gemm') then
+         val_d = stats%Time_BF_MVP_Gemm
+         valid_opt = 1
+      endif
+      if (trim(str) == 'Time_BF_MVP_Gemm_Leaf') then
+         val_d = stats%Time_BF_MVP_Gemm_Leaf
+         valid_opt = 1
+      endif
+      if (trim(str) == 'Time_BF_MVP_Gemm_Kernel') then
+         val_d = stats%Time_BF_MVP_Gemm_Kernel
+         valid_opt = 1
+      endif
+      if (trim(str) == 'Time_BF_MVP_Exchange') then
+         val_d = stats%Time_BF_MVP_Exchange
+         valid_opt = 1
+      endif
+      if (trim(str) == 'Time_BF_MVP_All2All') then
+         val_d = stats%Time_BF_MVP_All2All
+         valid_opt = 1
+      endif
+      if (trim(str) == 'Time_BF_MVP_Other') then
+         val_d = stats%Time_BF_MVP_Other
+         valid_opt = 1
+      endif
+      if (trim(str) == 'Flop_BF_MVP_Gemm_Leaf') then
+         val_d = stats%Flop_BF_MVP_Gemm_Leaf
+         valid_opt = 1
+      endif
+      if (trim(str) == 'Flop_BF_MVP_Gemm_Kernel') then
+         val_d = stats%Flop_BF_MVP_Gemm_Kernel
+         valid_opt = 1
+      endif
+      if (trim(str) == 'Cnt_Extract_Gemm') then
+         val_d = stats%Cnt_Extract_Gemm
+         valid_opt = 1
+      endif
+      if (trim(str) == 'Time_Extract_Gemm') then
+         val_d = stats%Time_Extract_Gemm
+         valid_opt = 1
+      endif
       if (trim(str) == 'Flop_C_Extract') then
          val_d = stats%Flop_C_Extract
+         valid_opt = 1
+      endif
+      !>**** the sketching construction's own timers (BF_randomized): the
+      !> sampling (the random vectors and the caller's matvec), the levels'
+      !> reconstruction from the samples, and of that the per-block algebra,
+      !> summed over the threads that ran it
+      if (trim(str) == 'Time_Random_Sample') then
+         val_d = stats%Time_random(2)
+         valid_opt = 1
+      endif
+      if (trim(str) == 'Time_Random_Resolve') then
+         val_d = stats%Time_random(3)
+         valid_opt = 1
+      endif
+      if (trim(str) == 'Time_Random_OneBlock') then
+         val_d = stats%Time_random(5)
+         valid_opt = 1
+      endif
+      if (trim(str) == 'Time_GPU_Warmup') then
+         val_d = stats%Time_GPU_Warmup
          valid_opt = 1
       endif
 
@@ -791,6 +876,10 @@ contains
          val_d = option%iter_solver
          valid_opt = 1
       endif
+      if (trim(str) == 'gmres_restart') then
+         val_d = option%gmres_restart
+         valid_opt = 1
+      endif
       if (trim(str) == 'xyzsort') then
          val_d = option%xyzsort
          valid_opt = 1
@@ -1027,8 +1116,60 @@ contains
          val_d = option%CA_level
          valid_opt = 1
       endif
+      if (trim(str) == 'H2_unstructured' .or. trim(str) == 'h2_unstructured') then
+         val_d = option%H2_unstructured
+         valid_opt = 1
+      endif
       if (trim(str) == 'H2_use_sketch' .or. trim(str) == 'h2_use_sketch') then
          val_d = option%H2_use_sketch
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_lazy_schur' .or. trim(str) == 'h2_lazy_schur') then
+         val_d = option%H2_lazy_schur
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_compress_factors' .or. trim(str) == 'h2_compress_factors') then
+         val_d = option%H2_compress_factors
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_GEMM_split' .or. trim(str) == 'h2_gemm_split') then
+         val_d = option%H2_GEMM_split
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_XRR_factor' .or. trim(str) == 'h2_xrr_factor') then
+         val_d = option%H2_XRR_factor
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_use_gpu' .or. trim(str) == 'h2_use_gpu') then
+         val_d = option%H2_use_gpu
+         valid_opt = 1
+      endif
+      if (trim(str) == 'HODLR_use_gpu' .or. trim(str) == 'hodlr_use_gpu') then
+         val_d = option%HODLR_use_gpu
+         valid_opt = 1
+      endif
+      if (trim(str) == 'HODLR_gpu_pieces' .or. trim(str) == 'hodlr_gpu_pieces') then
+         val_d = option%HODLR_gpu_pieces
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_CA_staged_halo' .or. trim(str) == 'h2_ca_staged_halo') then
+         val_d = option%H2_CA_staged_halo
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_CA_owner_component' .or. trim(str) == 'h2_ca_owner_component') then
+         val_d = option%H2_CA_owner_component
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_CA_pack_shared' .or. trim(str) == 'h2_ca_pack_shared') then
+         val_d = option%H2_CA_pack_shared
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_CA_solve' .or. trim(str) == 'h2_ca_solve') then
+         val_d = option%H2_CA_solve
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_CA_owner_serial' .or. trim(str) == 'h2_ca_owner_serial') then
+         val_d = option%H2_CA_owner_serial
          valid_opt = 1
       endif
       if (trim(str) == 'H2_ID_radius' .or. trim(str) == 'h2_id_radius') then
@@ -1041,6 +1182,22 @@ contains
       endif
       if (trim(str) == 'H2_ID_proxy_points' .or. trim(str) == 'h2_id_proxy_points') then
          val_d = option%H2_ID_proxy_points
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_s_op' .or. trim(str) == 'h2_s_op') then
+         val_d = option%H2_s_op
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_partial' .or. trim(str) == 'h2_partial') then
+         val_d = option%H2_partial
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_partial_extract' .or. trim(str) == 'h2_partial_extract') then
+         val_d = option%H2_partial_extract
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_extract' .or. trim(str) == 'h2_extract') then
+         val_d = option%H2_extract
          valid_opt = 1
       endif
 
@@ -1097,6 +1254,11 @@ contains
       if (trim(str) == 'iter_solver') then
          call c_f_pointer(val_Cptr, val_i)
          option%iter_solver = val_i
+         valid_opt = 1
+      endif
+      if (trim(str) == 'gmres_restart') then
+         call c_f_pointer(val_Cptr, val_i)
+         option%gmres_restart = val_i
          valid_opt = 1
       endif
       if (trim(str) == 'xyzsort') then
@@ -1322,9 +1484,74 @@ contains
          option%CA_level = val_i
          valid_opt = 1
       endif
+      if (trim(str) == 'H2_unstructured' .or. trim(str) == 'h2_unstructured') then
+         call c_f_pointer(val_Cptr, val_i)
+         option%H2_unstructured = val_i
+         valid_opt = 1
+      endif
       if (trim(str) == 'H2_use_sketch' .or. trim(str) == 'h2_use_sketch') then
          call c_f_pointer(val_Cptr, val_i)
          option%H2_use_sketch = val_i
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_lazy_schur' .or. trim(str) == 'h2_lazy_schur') then
+         call c_f_pointer(val_Cptr, val_i)
+         option%H2_lazy_schur = val_i
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_compress_factors' .or. trim(str) == 'h2_compress_factors') then
+         call c_f_pointer(val_Cptr, val_i)
+         option%H2_compress_factors = val_i
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_GEMM_split' .or. trim(str) == 'h2_gemm_split') then
+         call c_f_pointer(val_Cptr, val_i)
+         option%H2_GEMM_split = val_i
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_XRR_factor' .or. trim(str) == 'h2_xrr_factor') then
+         call c_f_pointer(val_Cptr, val_i)
+         option%H2_XRR_factor = val_i
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_use_gpu' .or. trim(str) == 'h2_use_gpu') then
+         call c_f_pointer(val_Cptr, val_i)
+         option%H2_use_gpu = val_i
+         valid_opt = 1
+      endif
+      if (trim(str) == 'HODLR_use_gpu' .or. trim(str) == 'hodlr_use_gpu') then
+         call c_f_pointer(val_Cptr, val_i)
+         option%HODLR_use_gpu = val_i
+         valid_opt = 1
+      endif
+      if (trim(str) == 'HODLR_gpu_pieces' .or. trim(str) == 'hodlr_gpu_pieces') then
+         call c_f_pointer(val_Cptr, val_i)
+         option%HODLR_gpu_pieces = val_i
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_CA_staged_halo' .or. trim(str) == 'h2_ca_staged_halo') then
+         call c_f_pointer(val_Cptr, val_i)
+         option%H2_CA_staged_halo = val_i
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_CA_owner_component' .or. trim(str) == 'h2_ca_owner_component') then
+         call c_f_pointer(val_Cptr, val_i)
+         option%H2_CA_owner_component = val_i
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_CA_pack_shared' .or. trim(str) == 'h2_ca_pack_shared') then
+         call c_f_pointer(val_Cptr, val_i)
+         option%H2_CA_pack_shared = val_i
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_CA_solve' .or. trim(str) == 'h2_ca_solve') then
+         call c_f_pointer(val_Cptr, val_i)
+         option%H2_CA_solve = val_i
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_CA_owner_serial' .or. trim(str) == 'h2_ca_owner_serial') then
+         call c_f_pointer(val_Cptr, val_i)
+         option%H2_CA_owner_serial = val_i
          valid_opt = 1
       endif
       if (trim(str) == 'H2_ID_radius' .or. trim(str) == 'h2_id_radius') then
@@ -1342,6 +1569,21 @@ contains
          option%H2_ID_proxy_points = val_i
          valid_opt = 1
       endif
+      if (trim(str) == 'H2_partial' .or. trim(str) == 'h2_partial') then
+         call c_f_pointer(val_Cptr, val_i)
+         option%H2_partial = val_i
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_partial_extract' .or. trim(str) == 'h2_partial_extract') then
+         call c_f_pointer(val_Cptr, val_i)
+         option%H2_partial_extract = val_i
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_extract' .or. trim(str) == 'h2_extract') then
+         call c_f_pointer(val_Cptr, val_i)
+         option%H2_extract = val_i
+         valid_opt = 1
+      endif
 
       ! if (trim(str) == 'sample_heuristic') then
       !    call c_f_pointer(val_Cptr, val_i)
@@ -1353,6 +1595,11 @@ contains
       if (trim(str) == 'tol_comp') then
          call c_f_pointer(val_Cptr, val_d)
          option%tol_comp = val_d
+         valid_opt = 1
+      endif
+      if (trim(str) == 'H2_s_op' .or. trim(str) == 'h2_s_op') then
+         call c_f_pointer(val_Cptr, val_d)
+         option%H2_s_op = val_d
          valid_opt = 1
       endif
       if (trim(str) == 'tol_rdetect' .or. trim(str) == 'tol_Rdetect') then
@@ -1832,6 +2079,142 @@ contains
    end subroutine C_BPACK_Construct_Init
 
 
+!>**** C interface of the tree plan of a distributed64 matrix of format 1, 2, 3 or 5: the depth of its cluster
+   !> tree and every process's range of the tree order, neither of which depends on the points
+   !> @param N: matrix size, < 2^31 (in)
+   !> @param Maxlevel: the depth, as Cluster_partition computes it (out)
+   !> @param ranges: process p's first and last tree index in ranges(2*p+1), ranges(2*p+2); first > last
+   !>        for a process without indices (out, 2*nproc)
+   !> @param option_Cptr, ptree_Cptr: the options and the process tree of the matrix (in)
+   subroutine C_BPACK_Tree_Plan(N, Maxlevel, ranges, option_Cptr, ptree_Cptr) bind(c, name="c_bpack_tree_plan_fortran")
+      implicit none
+      integer N, Maxlevel
+      integer ranges(*)
+      type(c_ptr) :: option_Cptr
+      type(c_ptr) :: ptree_Cptr
+      type(Hoption), pointer::option
+      type(proctree), pointer::ptree
+
+      call c_f_pointer(option_Cptr, option)
+      call c_f_pointer(ptree_Cptr, ptree)
+      Maxlevel = BPACK_Tree_Maxlevel(N, 0, option, ptree)
+      call BPACK_Tree_Ranges(N, Maxlevel, option, ptree, ranges(1:2*ptree%nproc))
+   end subroutine C_BPACK_Tree_Plan
+
+
+!>**** C interface of the initialization of a distributed64 matrix of format 1, 2, 3 or 5 from its cluster
+   !> tree (c_bpack_construct_init_distributed64 clusters the points without gathering them): the groups'
+   !> ranges are the halvings of 1..N (BPACK_Tree_Group_Ranges), their geometry is given.  No coordinates,
+   !> new2old or old2new are kept; the entry callbacks take tree indices (msh%distributed64).
+   !> @param N: matrix size (in)
+   !> @param Ndim: the points' dimension; 0 without geometry (nogeo 1) (in)
+   !> @param Maxlevel: the tree's depth, from c_bpack_tree_plan_fortran (in)
+   !> @param centers: Ndim x (2^(Maxlevel+1)-1), every group's center (in; unused when Ndim is 0)
+   !> @param radii: every group's radius (in)
+   !> @param boundaries: 2 x (2^(Maxlevel+1)-1), every group's CKD split: the dimension and the coordinate (in)
+   !> @param N_loc: the number of local row/column indices (out)
+   !> @param bmat_Cptr, option_Cptr, stats_Cptr, msh_Cptr, ker_Cptr, ptree_Cptr: as c_bpack_construct_init's
+   subroutine C_BPACK_Construct_Init_Tree(N, Ndim, Maxlevel, centers, radii, boundaries, N_loc, bmat_Cptr, option_Cptr, stats_Cptr, msh_Cptr, ker_Cptr, ptree_Cptr) bind(c, name="c_bpack_construct_init_tree_fortran")
+      implicit none
+      integer N, Ndim, Maxlevel, N_loc
+      real(kind=8) centers(*), radii(*), boundaries(*)
+      type(c_ptr) :: bmat_Cptr
+      type(c_ptr) :: option_Cptr
+      type(c_ptr) :: stats_Cptr
+      type(c_ptr) :: msh_Cptr
+      type(c_ptr) :: ker_Cptr
+      type(c_ptr) :: ptree_Cptr
+      type(Hoption), pointer::option
+      type(Hstat), pointer::stats
+      type(mesh), pointer::msh
+      type(kernelquant), pointer::ker
+      type(Bmatrix), pointer::bmat
+      type(proctree), pointer::ptree
+      integer threads_num, group, Maxgroup
+      integer, allocatable :: heads(:), tails(:)
+      character(len=1024)  :: strings
+
+      call c_f_pointer(option_Cptr, option)
+      call c_f_pointer(stats_Cptr, stats)
+      call c_f_pointer(ptree_Cptr, ptree)
+
+      allocate (bmat)
+      allocate (msh)
+      allocate (ker)
+      stats%Flop_Fill = 0
+      stats%Time_Fill = 0
+      stats%Time_Entry = 0
+      stats%Time_Entry_Traverse = 0
+      stats%Time_Entry_BF = 0
+      stats%Time_Entry_Comm = 0
+#ifdef HAVE_MPI
+      if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) 'NUMBER_MPI=', ptree%nproc
+#endif
+      threads_num = 1
+      CALL getenv("OMP_NUM_THREADS", strings)
+      strings = TRIM(strings)
+      if (LEN_TRIM(strings) > 0) then
+         read (strings, *) threads_num
+      endif
+      if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) 'OMP_NUM_THREADS=', threads_num
+#ifdef HAVE_OPENMP
+      call OMP_set_num_threads(threads_num)
+#endif
+      call init_random_seed()
+      if (ptree%MyID == Main_ID .and. option%verbosity >= 0) then
+         write (*, *) "BPACK_BUTTERFLY_SOLVER"
+         write (*, *) "   "
+         write (*, *) "User-supplied kernel, points clustered across the processes (distributed64):"
+         write (*, *) "    "
+         write (*, *) "Hierarchical format......"
+      endif
+
+      msh%Nunk = N
+      msh%distributed64 = .true.
+      msh%Nunk64 = N
+      call BPACK_Allocate_Format(bmat, option, Maxlevel)
+      Maxgroup = 2**(Maxlevel + 1) - 1
+      msh%Maxgroup = Maxgroup
+      allocate (msh%basis_group(Maxgroup))
+      call LogMemory(stats, SIZEOF(msh%basis_group)/1024.0d3)
+      if (ptree%MyID == Main_ID .and. option%verbosity >= 0) then
+         write (*, *) ''
+         write (*, *) 'Maxlevel_for_blocks:', Maxlevel
+         write (*, *) 'N_leaf:', int(msh%Nunk/(2**Maxlevel))
+         write (*, *) ''
+      endif
+      allocate (heads(Maxgroup), tails(Maxgroup))
+      call BPACK_Tree_Group_Ranges(N, Maxlevel, heads, tails)
+      do group = 1, Maxgroup
+         msh%basis_group(group)%head = heads(group)
+         msh%basis_group(group)%tail = tails(group)
+         if (Ndim > 0) then
+            allocate (msh%basis_group(group)%center(Ndim))
+            msh%basis_group(group)%center = centers((group - 1)*Ndim + 1:group*Ndim)
+            msh%basis_group(group)%radius = radii(group)
+         endif
+         msh%basis_group(group)%boundary(1:2) = boundaries(2*group - 1:2*group)
+      enddo
+      deallocate (heads, tails)
+
+      call BPACK_structuring(bmat, option, msh, ker, ptree, stats)
+      if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) "Hierarchical format finished"
+      if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) "    "
+
+      N_loc = max(0, msh%idxe - msh%idxs + 1)
+      msh%Ninternal_loc64 = N_loc
+      msh%idxs64 = msh%idxs
+      msh%idxe64 = msh%idxs + N_loc - 1
+
+      bmat_Cptr = c_loc(bmat)
+      option_Cptr = c_loc(option)
+      stats_Cptr = c_loc(stats)
+      msh_Cptr = c_loc(msh)
+      ker_Cptr = c_loc(ker)
+      ptree_Cptr = c_loc(ptree)
+   end subroutine C_BPACK_Construct_Init_Tree
+
+
 
    subroutine C_BPACK_Wrap_H2(bmat_Cptr, h2_ptr) bind(c, name="c_bpack_wrap_h2")
       use iso_c_binding
@@ -1854,15 +2237,97 @@ contains
       h2_ptr = bmat%h2
    end subroutine C_BPACK_Get_H2
 
-
-   subroutine C_BPACK_Set_Mesh_H2(N, new2old, idxs, idxe,msh_Cptr) bind(c, name="c_bpack_set_mesh_h2")
+!>**** C interface of reading the GPU state of a non-H2 matrix (null if none)
+   subroutine C_BPACK_Get_Gpu(bmat_Cptr, gpu_ptr) bind(c, name="c_bpack_get_gpu")
+      use iso_c_binding
       implicit none
-      integer N
+      type(c_ptr), value :: bmat_Cptr
+      type(c_ptr)        :: gpu_ptr
+      type(Bmatrix), pointer :: bmat
+      call c_f_pointer(bmat_Cptr, bmat)
+      gpu_ptr = bmat%gpu
+   end subroutine C_BPACK_Get_Gpu
+
+!>**** C interface of attaching a GPU state to a non-H2 matrix (which then owns it)
+   subroutine C_BPACK_Set_Gpu(bmat_Cptr, gpu_ptr) bind(c, name="c_bpack_set_gpu")
+      use iso_c_binding
+      implicit none
+      type(c_ptr), value :: bmat_Cptr
+      type(c_ptr), value :: gpu_ptr
+      type(Bmatrix), pointer :: bmat
+      call c_f_pointer(bmat_Cptr, bmat)
+      call assert(.not. c_associated(bmat%gpu), 'c_bpack_set_gpu: the matrix already has a GPU state')
+      bmat%gpu = gpu_ptr
+      if (associated(bmat%ho_bf)) bmat%ho_bf%gpu = gpu_ptr
+   end subroutine C_BPACK_Set_Gpu
+
+!>**** C interface of reading the distributed64 state of a format 1, 2, 3 or 5 matrix (null if the matrix was made with c_bpack_construct_init)
+   subroutine C_BPACK_Get_Dist64(bmat_Cptr, dist64_ptr) bind(c, name="c_bpack_get_dist64")
+      use iso_c_binding
+      implicit none
+      type(c_ptr), value :: bmat_Cptr
+      type(c_ptr)        :: dist64_ptr
+      type(Bmatrix), pointer :: bmat
+      call c_f_pointer(bmat_Cptr, bmat)
+      dist64_ptr = bmat%dist64
+   end subroutine C_BPACK_Get_Dist64
+
+!>**** C interface of attaching the distributed64 state to a format 1, 2, 3 or 5 matrix (which then owns it, c_bpack_delete)
+   subroutine C_BPACK_Set_Dist64(bmat_Cptr, dist64_ptr) bind(c, name="c_bpack_set_dist64")
+      use iso_c_binding
+      implicit none
+      type(c_ptr), value :: bmat_Cptr
+      type(c_ptr), value :: dist64_ptr
+      type(Bmatrix), pointer :: bmat
+      call c_f_pointer(bmat_Cptr, bmat)
+      call assert(.not. c_associated(bmat%dist64), 'c_bpack_set_dist64: the matrix already has a distributed64 state')
+      bmat%dist64 = dist64_ptr
+   end subroutine C_BPACK_Set_Dist64
+
+!>**** C interface of the last step of the initialization of a distributed64 matrix of format 1, 2, 3 or 5,
+   !> after c_bpack_set_dist64 (collective): its mesh gets the state (msh%dist64), and with knn > 0 the
+   !> points' nearest neighbours are found across the ranks (FindKNNs_distributed64)
+   !> @param bmat_Cptr, option_Cptr, stats_Cptr, msh_Cptr, ker_Cptr, ptree_Cptr: as c_bpack_construct_init's
+   subroutine C_BPACK_Dist64_Attach(bmat_Cptr, option_Cptr, stats_Cptr, msh_Cptr, ker_Cptr, ptree_Cptr) bind(c, name="c_bpack_dist64_attach_fortran")
+      implicit none
+      type(c_ptr) :: bmat_Cptr
+      type(c_ptr) :: option_Cptr
+      type(c_ptr) :: stats_Cptr
+      type(c_ptr) :: msh_Cptr
+      type(c_ptr) :: ker_Cptr
+      type(c_ptr) :: ptree_Cptr
+      type(Hoption), pointer::option
+      type(Hstat), pointer::stats
+      type(mesh), pointer::msh
+      type(kernelquant), pointer::ker
+      type(Bmatrix), pointer::bmat
+      type(proctree), pointer::ptree
+
+      call c_f_pointer(bmat_Cptr, bmat)
+      call c_f_pointer(option_Cptr, option)
+      call c_f_pointer(stats_Cptr, stats)
+      call c_f_pointer(msh_Cptr, msh)
+      call c_f_pointer(ker_Cptr, ker)
+      call c_f_pointer(ptree_Cptr, ptree)
+      call BPACK_require(msh%distributed64 .and. c_associated(bmat%dist64), &
+                         'c_bpack_dist64_attach_fortran: not a distributed64 matrix')
+      msh%dist64 = bmat%dist64
+      if (option%knn > 0) call FindKNNs_distributed64(option, msh, ker, stats, ptree)
+   end subroutine C_BPACK_Dist64_Attach
+
+
+   subroutine C_BPACK_Set_Mesh_H2(N, new2old, idxs, idxe, nproc, rank_idxs, rank_idxe, nmin_leaf, msh_Cptr) bind(c, name="c_bpack_set_mesh_h2")
+      implicit none
+      integer N, nproc, nmin_leaf
       integer new2old(N)
       integer idxs, idxe
+      integer rank_idxs(nproc), rank_idxe(nproc)
       type(c_ptr) :: msh_Cptr
       type(mesh), pointer::msh
-      integer ii
+      integer ii, level, Lrank, Maxlevel, extra, minsize, group, head, tail, mid
+      integer rh, rt, rmid, minleaf, ngrp
+      integer, allocatable :: rhd(:), rtl(:), th(:), tt(:)
+      character(len=256) :: msg
 
       allocate(msh)
       msh%Nunk = N
@@ -1874,8 +2339,133 @@ contains
       enddo
       msh%idxs = idxs
       msh%idxe = idxe
+
+      !>**** The index tree a butterfly block built on this mesh needs:
+      !> C_BF_Construct_Init reads Maxgroup and basis_group, and
+      !> ComputeParallelIndices derives the block's M_p/N_p from the groups at
+      !> the level of the process tree, so those levels have to carry the
+      !> ranks' own ranges for the block to come out distributed exactly as
+      !> this H2 is.  Without this the mesh reached C_BF_Construct_Init with
+      !> Maxgroup undefined.  The process tree splits a group's ranks the way
+      !> NumberingPtree does: ranks [rh,rt] bisect at (rh+rt)/2, and a group
+      !> left with a single rank hands that rank to both children.  Mirroring
+      !> that here makes basis_group agree with pgrp at every level for any
+      !> rank count, not only a power of two; a one-rank group still splits its
+      !> index range, or the index tree would not partition 1..N.  The levels
+      !> below the process tree split evenly and only give the depth other
+      !> code asserts on.
+      Lrank = 0
+      do while (2**Lrank < nproc)
+         Lrank = Lrank + 1
+      enddo
+      minsize = N
+      do ii = 1, nproc
+         minsize = min(minsize, rank_idxe(ii) - rank_idxs(ii) + 1)
+      enddo
+      call BPACK_require(minsize >= 1, &
+         'c_bpack_set_mesh_h2: a rank holds no points; it cannot carry a share of a butterfly block')
+      call BPACK_require(rank_idxs(1) == 1 .and. rank_idxe(nproc) == N, &
+         'c_bpack_set_mesh_h2: the ranks index ranges do not tile 1..N')
+
+      ngrp = 2**(Lrank + 1) - 1
+      allocate (rhd(ngrp), rtl(ngrp), th(ngrp), tt(ngrp))
+      rhd(1) = 0; rtl(1) = nproc - 1
+      th(1) = 1; tt(1) = N
+      do level = 0, Lrank - 1
+         do group = 2**level, 2**(level + 1) - 1
+            rh = rhd(group); rt = rtl(group)
+            head = th(group); tail = tt(group)
+            if (rh == rt) then
+               rhd(2*group) = rh; rtl(2*group) = rt
+               rhd(2*group + 1) = rh; rtl(2*group + 1) = rt
+               mid = head + (tail - head + 1)/2 - 1
+            else
+               rmid = (rh + rt)/2
+               rhd(2*group) = rh; rtl(2*group) = rmid
+               rhd(2*group + 1) = rmid + 1; rtl(2*group + 1) = rt
+               mid = rank_idxe(rmid + 1)
+            endif
+            th(2*group) = head; tt(2*group) = mid
+            th(2*group + 1) = mid + 1; tt(2*group + 1) = tail
+         enddo
+      enddo
+
+      minleaf = N
+      rmid = 0
+      do group = 2**Lrank, 2**(Lrank + 1) - 1
+         if (tt(group) - th(group) + 1 < minleaf) then
+            minleaf = tt(group) - th(group) + 1
+            rmid = rhd(group)
+         endif
+      enddo
+      !>**** A rank alone in a group above the process tree's leaves halves its
+      !> range at each level left, so it needs 2^(levels left) points (two for
+      !> a rank alone one level up, with a rank count not a power of two); the
+      !> H2 tree depth is chosen for that (butterfly::mesh_points_needed)
+      if (minleaf < 1) then
+         write (msg, '(A,I0,A,I0,A,I0,A)') 'c_bpack_set_mesh_h2: rank ', rmid, ' of ', nproc, ' holds ', &
+            rank_idxe(rmid + 1) - rank_idxs(rmid + 1) + 1, &
+            ' point(s), too few to split its range down to the process tree leaves (an empty index group)'
+         call BPACK_require(.false., trim(msg))
+      endif
+      !>**** How far below the process tree the index tree goes.  It used to
+      !> stop at 2 extra levels, which only gave the depth other code asserts
+      !> on; but a butterfly block built on this mesh takes its depth from
+      !> here (level_butterfly = Maxlevel - 1 in C_BF_Construct_Init), so that
+      !> cap pinned F12/F21/S at about log2(nproc)+3 levels however large the
+      !> matrix was, leaving few blocks per level to spread over the threads
+      !> and a high rank in each.  Go down to nmin_leaf points a group
+      !> instead, which is what the caller's leaf size asks for, and keep a
+      !> hard stop so a tiny nmin_leaf cannot run the tree away.
+      extra = 0
+      do while (extra < 16 .and. minleaf/(2**(extra + 1)) >= max(nmin_leaf, 1))
+         extra = extra + 1
+      enddo
+      Maxlevel = Lrank + extra
+      msh%Maxgroup = 2**(Maxlevel + 1) - 1
+      allocate (msh%basis_group(msh%Maxgroup))
+      do group = 1, ngrp
+         msh%basis_group(group)%head = th(group)
+         msh%basis_group(group)%tail = tt(group)
+      enddo
+      deallocate (rhd, rtl, th, tt)
+      do level = Lrank, Maxlevel - 1
+         do group = 2**level, 2**(level + 1) - 1
+            head = msh%basis_group(group)%head
+            tail = msh%basis_group(group)%tail
+            mid = head + (tail - head + 1)/2 - 1
+            msh%basis_group(2*group)%head = head
+            msh%basis_group(2*group)%tail = mid
+            msh%basis_group(2*group + 1)%head = mid + 1
+            msh%basis_group(2*group + 1)%tail = tail
+         enddo
+      enddo
+
       msh_Cptr = c_loc(msh)
    end subroutine C_BPACK_Set_Mesh_H2
+
+   subroutine C_BPACK_Set_Mesh_Distributed64(N_global, N_input_local, N_internal_local, internal_global_start, msh_Cptr) bind(c, name="c_bpack_set_mesh_distributed64")
+      use iso_c_binding
+      implicit none
+      integer(c_int64_t), intent(in) :: N_global
+      integer(c_int64_t), intent(in) :: N_input_local
+      integer(c_int64_t), intent(in) :: N_internal_local
+      integer(c_int64_t), intent(in) :: internal_global_start
+      type(c_ptr) :: msh_Cptr
+      type(mesh), pointer :: msh
+
+      allocate(msh)
+      msh%Nunk = 0
+      msh%idxs = 1
+      msh%idxe = 0
+      msh%distributed64 = .true.
+      msh%Nunk64 = N_global
+      msh%Ninput_loc64 = N_input_local
+      msh%Ninternal_loc64 = N_internal_local
+      msh%idxs64 = internal_global_start
+      msh%idxe64 = internal_global_start + N_internal_local - 1
+      msh_Cptr = c_loc(msh)
+   end subroutine C_BPACK_Set_Mesh_Distributed64
 
 
 !>**** C interface of multi-dimensional BF construction via entry evaluation
@@ -2052,6 +2642,8 @@ contains
       type(mesh), pointer::msh
 
       call c_f_pointer(msh_Cptr, msh)
+      call BPACK_require(allocated(msh%new2old), 'c_bpack_new2old: a distributed64 matrix keeps no new2old '// &
+                         '(c_bpack_get_distributed_layout64 holds its ordering)')
       oldidx = msh%new2old(msh%idxs + newidx_loc - 1)
 
    end subroutine C_BPACK_New2Old
@@ -2069,6 +2661,8 @@ contains
       type(mesh), pointer::msh
 
       call c_f_pointer(msh_Cptr, msh)
+      call BPACK_require(allocated(msh%old2new), 'c_bpack_old2new: a distributed64 matrix keeps no old2new '// &
+                         '(c_bpack_get_distributed_layout64 holds its ordering)')
       newidx = msh%old2new(oldidx)
 
    end subroutine C_BPACK_Old2New
@@ -2598,6 +3192,487 @@ contains
    !> @param C_FuncDistmn: the C_pointer to user-provided function to compute distance between any row and column of the matrix
    !> @param C_FuncNearFar: the C_pointer to user-provided function to determine whether a block (in permuted order) is compressible or not
    !> @param C_QuantApp: the C_pointer to user-defined quantities required to for entry evaluation,sampling,distance and compressibility test (in)
+!>**** The rank that owns butterfly block (index_i, index_j) at a level, and
+   !> this rank's id in the block's process group: what BF_exchange_matvec's
+   !> destination rule needs (GetBlockPID), exposed so a caller mirroring the
+   !> exchange uses the same answer rather than its own copy of the rule.
+   !> `mode` is 'R' or 'C'.  Returns a zero-based rank within the block's
+   !> communicator, or -1 when the block has no owner here.
+   subroutine C_BF_Get_Block_PID(bf_Cptr, ptree_Cptr, level, index_i, index_j, mode, pid, myid, nproc) bind(c, name="c_bf_get_block_pid")
+      implicit none
+      type(c_ptr), value :: bf_Cptr, ptree_Cptr
+      integer, value :: level, index_i, index_j
+      character(kind=c_char), value :: mode
+      integer :: pid, myid, nproc
+      type(matrixblock), pointer :: blocks
+      type(proctree), pointer :: ptree
+      integer :: pgno_sub
+
+      call c_f_pointer(bf_Cptr, blocks)
+      call c_f_pointer(ptree_Cptr, ptree)
+      nproc = ptree%pgrp(blocks%pgno)%nproc
+      myid = ptree%MyID - ptree%pgrp(blocks%pgno)%head
+      pgno_sub = -1
+      call GetBlockPID(ptree, blocks%pgno, level, blocks%level_butterfly, &
+                       index_i, index_j, mode, pgno_sub)
+      if (pgno_sub < 0) then
+         pid = -1
+      else
+         pid = ptree%pgrp(pgno_sub)%head - ptree%pgrp(blocks%pgno)%head
+      endif
+   end subroutine C_BF_Get_Block_PID
+
+   !>**** A butterfly block's own communicator, and whether this rank heads
+   !> its sub-group of the block.  BF_exchange_matvec sends a block only from
+   !> the head of the sub-group that holds it (the other ranks of the
+   !> sub-group hold the same copy) and exchanges on the block's
+   !> communicator, so a caller mirroring the exchange needs both; both are
+   !> properties of the block alone, not of an index pair.
+   subroutine C_BF_Get_Sub_Head(bf_Cptr, ptree_Cptr, is_head, comm, nproc) bind(c, name="c_bf_get_sub_head")
+      implicit none
+      type(c_ptr), value :: bf_Cptr, ptree_Cptr
+      integer :: is_head, comm, nproc
+      type(matrixblock), pointer :: blocks
+      type(proctree), pointer :: ptree
+      integer :: pgno_sub_mine
+
+      call c_f_pointer(bf_Cptr, blocks)
+      call c_f_pointer(ptree_Cptr, ptree)
+      call GetPgno_Sub(ptree, blocks%pgno, blocks%level_butterfly, pgno_sub_mine)
+      is_head = 0
+      if (ptree%pgrp(pgno_sub_mine)%head == ptree%MyID) is_head = 1
+      comm = ptree%pgrp(blocks%pgno)%Comm
+      nproc = ptree%pgrp(blocks%pgno)%nproc
+   end subroutine C_BF_Get_Sub_Head
+
+   !>**** Where each block of a sweep level's local grid must be sent, as
+   !> BF_exchange_matvec decides it: the whole rule in one call, so a caller
+   !> mirroring the exchange elsewhere (GPU_BACKEND/bf_gpu) holds no copy of
+   !> it.  `mode` and `collect` are that routine's own arguments; the grid is
+   !> described by its ranges, as GetLocalBlockRange returns them.
+   !> `pid((ii-1)*nc + jj)` is the zero-based rank in the block's
+   !> communicator that block (ii, jj) goes to, or -1 when this rank does not
+   !> send it - either because it is already in place or because this rank is
+   !> not the head of the sub-group holding it.
+   subroutine C_BF_Get_Exchange_Dest(bf_Cptr, ptree_Cptr, level, mode, collect, nr, nc, &
+                                     idx_r, inc_r, idx_c, inc_c, pid) bind(c, name="c_bf_get_exchange_dest")
+      implicit none
+      type(c_ptr), value :: bf_Cptr, ptree_Cptr
+      integer, value :: level, nr, nc, idx_r, inc_r, idx_c, inc_c
+      character(kind=c_char), value :: mode, collect
+      integer :: pid(*)
+      type(matrixblock), pointer :: blocks
+      type(proctree), pointer :: ptree
+      integer :: ii, jj, index_i, index_j, index_i0, index_j0, pgno_sub, pgno_sub_mine, dest
+      integer :: level_butterfly
+      character :: modetrans
+
+      call c_f_pointer(bf_Cptr, blocks)
+      call c_f_pointer(ptree_Cptr, ptree)
+      level_butterfly = blocks%level_butterfly
+      if (mode == 'R') modetrans = 'C'
+      if (mode == 'C') modetrans = 'R'
+      call GetPgno_Sub(ptree, blocks%pgno, level_butterfly, pgno_sub_mine)
+
+      do ii = 1, nr
+      do jj = 1, nc
+         index_i = (ii - 1)*inc_r + idx_r
+         index_j = (jj - 1)*inc_c + idx_c
+         if (collect == 'R') then ! pair-wise reduction
+            if (mode == 'R') then
+               index_i0 = floor_safe((index_i - 1)/2d0) + 1
+               index_j0 = 2*index_j - mod(index_i, 2)
+            elseif (mode == 'C') then
+               index_i0 = 2*index_i - mod(index_j, 2)
+               index_j0 = floor_safe((index_j - 1)/2d0) + 1
+            endif
+            call GetBlockPID(ptree, blocks%pgno, level, level_butterfly, index_i0, index_j0, modetrans, pgno_sub)
+         elseif (collect == 'B') then ! pair-wise broadcast
+            if (mode == 'R') then
+               index_j0 = index_j + 2*mod(index_j, 2) - 1
+               index_i0 = index_i
+            elseif (mode == 'C') then
+               index_i0 = index_i + 2*mod(index_i, 2) - 1
+               index_j0 = index_j
+            endif
+            call GetBlockPID(ptree, blocks%pgno, level, level_butterfly, index_i0, index_j0, mode, pgno_sub)
+         endif
+         dest = -1
+         if (pgno_sub > 0) then
+            if (ptree%pgrp(pgno_sub)%head /= ptree%MyID .and. ptree%pgrp(pgno_sub_mine)%head == ptree%MyID) then
+               dest = ptree%pgrp(pgno_sub)%head - ptree%pgrp(blocks%pgno)%head
+            endif
+         endif
+         pid((ii - 1)*nc + jj) = dest
+      enddo
+      enddo
+   end subroutine C_BF_Get_Exchange_Dest
+
+   !>**** The vector ranges a butterfly sweep uses at each level, as
+   !> GetLocalBlockRange computes them, so a caller mirroring the sweep does
+   !> not reimplement that logic.  `dir` is 'R' for the half below level_half
+   !> and 'C' for the half above it; the arrays take level_butterfly + 2
+   !> entries, index l holding the range at sweep level l.
+   subroutine C_BF_Get_Vec_Ranges(bf_Cptr, ptree_Cptr, dir, idx_r, inc_r, nr, idx_c, inc_c, nc) bind(c, name="c_bf_get_vec_ranges")
+      implicit none
+      type(c_ptr), value :: bf_Cptr, ptree_Cptr
+      character(kind=c_char), value :: dir
+      integer :: idx_r(*), inc_r(*), nr(*), idx_c(*), inc_c(*), nc(*)
+      type(matrixblock), pointer :: blocks
+      type(proctree), pointer :: ptree
+      integer :: l, ir, er, n_r, ic, ec, n_c
+
+      call c_f_pointer(bf_Cptr, blocks)
+      call c_f_pointer(ptree_Cptr, ptree)
+      do l = 0, blocks%level_butterfly + 1
+         call GetLocalBlockRange(ptree, blocks%pgno, l, blocks%level_butterfly, &
+                                 ir, er, n_r, ic, ec, n_c, dir)
+         idx_r(l + 1) = ir; inc_r(l + 1) = er; nr(l + 1) = n_r
+         idx_c(l + 1) = ic; inc_c(l + 1) = ec; nc(l + 1) = n_c
+      enddo
+   end subroutine C_BF_Get_Vec_Ranges
+
+   !>**** Where each block of a sweep level goes in the row/column
+   !> redistribution at the sweep's midpoint, as BF_all2all_vec_n_ker decides
+   !> it for `kerflag = 0` (vector blocks).  Same shape as
+   !> C_BF_Get_Exchange_Dest, and the same convention: `pid((ii-1)*nc + jj)` is
+   !> the zero-based rank in the block's communicator, or -1 when this rank
+   !> does not send the block.  `level` is the SOURCE level in the source
+   !> ordering and `mode_new` the destination ordering; the target level
+   !> follows from them, as it does there.  The grid described by the ranges is
+   !> the source grid.
+   !>
+   !> Unlike the pair-wise exchange this one has a single producer per target
+   !> block (the Fortran asserts it) and so assigns rather than accumulates; a
+   !> caller that zeroes its target level first can use one accumulating
+   !> unpack for both.
+   subroutine C_BF_Get_All2all_Dest(bf_Cptr, ptree_Cptr, level, mode_new, nr, nc, &
+                                    idx_r, inc_r, idx_c, inc_c, pid) bind(c, name="c_bf_get_all2all_dest")
+      implicit none
+      type(c_ptr), value :: bf_Cptr, ptree_Cptr
+      integer, value :: level, nr, nc, idx_r, inc_r, idx_c, inc_c
+      character(kind=c_char), value :: mode_new
+      integer :: pid(*)
+      type(matrixblock), pointer :: blocks
+      type(proctree), pointer :: ptree
+      integer :: ii, jj, index_i, index_j, pgno_sub, pgno_sub_mine, dest
+      integer :: level_butterfly, level_new
+
+      call c_f_pointer(bf_Cptr, blocks)
+      call c_f_pointer(ptree_Cptr, ptree)
+      level_butterfly = blocks%level_butterfly
+      ! mode_new and level_new determine the block range in the new mode
+      if (mode_new == 'R') then
+         level_new = max(level - 1, 0)
+      else
+         level_new = min(level + 1, level_butterfly + 1)
+      endif
+      call GetPgno_Sub(ptree, blocks%pgno, level_butterfly, pgno_sub_mine)
+
+      do ii = 1, nr
+      do jj = 1, nc
+         index_i = (ii - 1)*inc_r + idx_r
+         index_j = (jj - 1)*inc_c + idx_c
+         call GetBlockPID(ptree, blocks%pgno, level_new, level_butterfly, index_i, index_j, mode_new, pgno_sub)
+         dest = -1
+         if (pgno_sub > 0) then
+            if (ptree%pgrp(pgno_sub_mine)%head == ptree%MyID) then
+               dest = ptree%pgrp(pgno_sub)%head - ptree%pgrp(blocks%pgno)%head
+            endif
+         endif
+         pid((ii - 1)*nc + jj) = dest
+      enddo
+      enddo
+   end subroutine C_BF_Get_All2all_Dest
+
+   !>**** The target grid of that redistribution: GetLocalBlockRange at the
+   !> level and ordering C_BF_Get_All2all_Dest sends to, which is also what the
+   !> level's descriptors become afterwards.
+   subroutine C_BF_Get_All2all_Range(bf_Cptr, ptree_Cptr, level, mode_new, &
+                                     idx_r, inc_r, nr, idx_c, inc_c, nc) bind(c, name="c_bf_get_all2all_range")
+      implicit none
+      type(c_ptr), value :: bf_Cptr, ptree_Cptr
+      integer, value :: level
+      character(kind=c_char), value :: mode_new
+      integer :: idx_r, inc_r, nr, idx_c, inc_c, nc
+      type(matrixblock), pointer :: blocks
+      type(proctree), pointer :: ptree
+      integer :: level_butterfly, level_new
+
+      call c_f_pointer(bf_Cptr, blocks)
+      call c_f_pointer(ptree_Cptr, ptree)
+      level_butterfly = blocks%level_butterfly
+      if (mode_new == 'R') then
+         level_new = max(level - 1, 0)
+      else
+         level_new = min(level + 1, level_butterfly + 1)
+      endif
+      call GetLocalBlockRange(ptree, blocks%pgno, level_new, level_butterfly, &
+                              idx_r, inc_r, nr, idx_c, inc_c, nc, mode_new)
+   end subroutine C_BF_Get_All2all_Range
+
+   !>**** The sub-group that owns one block of a level: its size, its
+   !> communicator and whether this rank heads it.  The 'N' sweep's last step
+   !> broadcasts the single vector block inside that sub-group before applying
+   !> U when the sub-group spans more than one rank, so a caller mirroring the
+   !> sweep needs the same three answers.
+   subroutine C_BF_Get_Block_Group(bf_Cptr, ptree_Cptr, level, index_i, index_j, mode, &
+                                   nproc, comm, is_head) bind(c, name="c_bf_get_block_group")
+      implicit none
+      type(c_ptr), value :: bf_Cptr, ptree_Cptr
+      integer, value :: level, index_i, index_j
+      character(kind=c_char), value :: mode
+      integer :: nproc, comm, is_head
+      type(matrixblock), pointer :: blocks
+      type(proctree), pointer :: ptree
+      integer :: pgno_sub
+
+      call c_f_pointer(bf_Cptr, blocks)
+      call c_f_pointer(ptree_Cptr, ptree)
+      pgno_sub = -1
+      call GetBlockPID(ptree, blocks%pgno, level, blocks%level_butterfly, &
+                       index_i, index_j, mode, pgno_sub)
+      ! nproc 0 says there is no such sub-group; comm then holds the block's
+      ! own communicator rather than a null handle, so a caller that ignores
+      ! nproc still has something valid
+      nproc = 0
+      comm = ptree%pgrp(blocks%pgno)%Comm
+      is_head = 0
+      if (pgno_sub > 0) then
+         nproc = ptree%pgrp(pgno_sub)%nproc
+         comm = ptree%pgrp(pgno_sub)%Comm
+         if (ptree%pgrp(pgno_sub)%head == ptree%MyID) is_head = 1
+      endif
+   end subroutine C_BF_Get_Block_Group
+
+   !>**** The vector-level ranges of a butterfly matvec sweep, exactly as
+   !> BF_block_MVP_dat_nonbatch sets them, for a caller that mirrors the sweep
+   !> elsewhere (GPU_BACKEND/bf_gpu).  C_BF_Get_Vec_Ranges returns the raw
+   !> GetLocalBlockRange output, which is the KERNEL grid; this returns the
+   !> VECTOR grid, which differs from it in two ways that matter:
+   !>
+   !>   * below the sweep's midpoint a rank that owns a single block column
+   !>     ('N') or row ('T') widens its range to the pair, so the pair-wise
+   !>     broadcast of BF_exchange_matvec has somewhere to put the partner;
+   !>   * above the midpoint the ranges are converted from the column-wise
+   !>     kernel grid to the row-wise output grid ('N'), or the reverse ('T').
+   !>
+   !> The arrays take level_butterfly + 3 entries, index l holding the range
+   !> of BFvec%vec(l).  `chara` is 'N' or 'T', as the sweep takes it.  A level
+   !> this rank holds nothing at comes back with nr or nc zero.
+   !>
+   !> This is a transcription of the sweep's own arithmetic, so it can drift
+   !> from it.  What catches a drift is bf_gpu_test/bf_roundtrip, which
+   !> compares the GPU sweep's result against BF_block_MVP_dat at several rank
+   !> counts: a wrong range gives a wrong product, not a plausible one.
+   subroutine C_BF_Get_MVP_Vec_Ranges(bf_Cptr, ptree_Cptr, chara, idx_r, inc_r, nr, idx_c, inc_c, nc) &
+      bind(c, name="c_bf_get_mvp_vec_ranges")
+      implicit none
+      type(c_ptr), value :: bf_Cptr, ptree_Cptr
+      character(kind=c_char), value :: chara
+      integer :: idx_r(*), inc_r(*), nr(*), idx_c(*), inc_c(*), nc(*)
+      type(matrixblock), pointer :: blocks
+      type(proctree), pointer :: ptree
+      integer :: level, level_butterfly, level_half, lv
+      integer :: ir, er, n_r, ic, ec, n_c, ir0, er0, n_r0, ic0, ec0, n_c0
+
+      call c_f_pointer(bf_Cptr, blocks)
+      call c_f_pointer(ptree_Cptr, ptree)
+      level_butterfly = blocks%level_butterfly
+      level_half = blocks%level_half
+      do lv = 1, level_butterfly + 3
+         idx_r(lv) = 1; inc_r(lv) = 1; nr(lv) = 0
+         idx_c(lv) = 1; inc_c(lv) = 1; nc(lv) = 0
+      enddo
+
+      if (chara == 'N') then
+         ! vec(0): the input, partitioned as ButterflyV is
+         idx_r(1) = 1; inc_r(1) = 1; nr(1) = 1
+         idx_c(1) = blocks%ButterflyV%idx
+         inc_c(1) = blocks%ButterflyV%inc
+         nc(1) = blocks%ButterflyV%nblk_loc
+
+         do level = 0, level_half
+            call GetLocalBlockRange(ptree, blocks%pgno, level, level_butterfly, ir, er, n_r, ic, ec, n_c, 'R')
+            if (n_r > 0 .and. n_c > 0) then
+               if (level_half /= level) then ! the last level doesn't double block columns
+               if (n_c == 1 .and. 2**(level_butterfly - level) > 1) then
+                  n_c = 2
+                  ic = ic - 1 + mod(ic, 2)
+               endif
+               endif
+            endif
+            lv = level + 2
+            idx_r(lv) = ir; inc_r(lv) = er; nr(lv) = n_r
+            idx_c(lv) = ic; inc_c(lv) = ec; nc(lv) = n_c
+         enddo
+
+         do level = level_half + 1, level_butterfly + 1
+            call GetLocalBlockRange(ptree, blocks%pgno, level, level_butterfly, ir0, er0, n_r0, ic0, ec0, n_c0, 'C')
+            ! column-wise kernel ranges to row-wise output vector ranges
+            if (level /= 0 .and. level /= level_butterfly + 1) then
+               ir = ir0*2 - 1
+               n_r = n_r0*2
+               er = er0
+               ic = ceiling_safe(ic0/2d0)
+               if (ec0 > 1) then
+                  n_c = n_c0
+               else
+                  n_c = ceiling_safe(n_c0/2d0)
+               endif
+               ec = ceiling_safe(ec0/2d0)
+            else
+               ir = ir0; n_r = n_r0; er = er0
+               ic = ic0; n_c = n_c0; ec = ec0
+            endif
+            lv = level + 2
+            idx_r(lv) = ir; inc_r(lv) = er; nr(lv) = n_r
+            idx_c(lv) = ic; inc_c(lv) = ec; nc(lv) = n_c
+         enddo
+
+      elseif (chara == 'T' .or. chara == 'C') then
+         ! vec(0): the input, partitioned as ButterflyU is
+         idx_r(1) = blocks%ButterflyU%idx
+         inc_r(1) = blocks%ButterflyU%inc
+         nr(1) = blocks%ButterflyU%nblk_loc
+         idx_c(1) = 1; inc_c(1) = 1; nc(1) = 1
+
+         do level = level_butterfly + 1, level_half + 1, -1
+            call GetLocalBlockRange(ptree, blocks%pgno, level, level_butterfly, ir, er, n_r, ic, ec, n_c, 'C')
+            if (n_r > 0 .and. n_c > 0) then
+               if (level_half + 1 /= level) then ! the last level doesn't double block rows
+               if (n_r == 1 .and. 2**(level - 1) > 1) then
+                  n_r = 2
+                  ir = ir - 1 + mod(ir, 2)
+               endif
+               endif
+            endif
+            lv = level_butterfly - level + 3
+            idx_r(lv) = ir; inc_r(lv) = er; nr(lv) = n_r
+            idx_c(lv) = ic; inc_c(lv) = ec; nc(lv) = n_c
+         enddo
+
+         do level = level_half, 0, -1
+            call GetLocalBlockRange(ptree, blocks%pgno, level, level_butterfly, ir0, er0, n_r0, ic0, ec0, n_c0, 'R')
+            ! row-wise kernel ranges to column-wise output vector ranges
+            if (level /= 0 .and. level /= level_butterfly + 1) then
+               ir = ceiling_safe(ir0/2d0)
+               if (er0 > 1) then
+                  n_r = n_r0
+               else
+                  n_r = ceiling_safe(n_r0/2d0)
+               endif
+               er = ceiling_safe(er0/2d0)
+               ic = ic0*2 - 1
+               n_c = n_c0*2
+               ec = ec0
+            else
+               ir = ir0; n_r = n_r0; er = er0
+               ic = ic0; n_c = n_c0; ec = ec0
+            endif
+            lv = level_butterfly - level + 3
+            idx_r(lv) = ir; inc_r(lv) = er; nr(lv) = n_r
+            idx_c(lv) = ic; inc_c(lv) = ec; nc(lv) = n_c
+         enddo
+      endif
+   end subroutine C_BF_Get_MVP_Vec_Ranges
+
+   !>**** The factor layout of a butterfly block, for a caller that mirrors it
+   !> elsewhere (GPU_BACKEND/bf_gpu).  Two steps: the sizes first, so the
+   !> caller can allocate, then the per-level ranges and the per-block shapes
+   !> and addresses.  The levels are given in the order the 'N' sweep uses
+   !> them: V, then ButterflyKerl(1..level_butterfly), then U.
+   !> @param nlevels: level_butterfly + 2
+   !> @param nblocks: the blocks of every level, summed
+   subroutine C_BF_Get_Layout(bf_Cptr, level_butterfly, level_half, M, N, M_loc, N_loc, nlevels, nblocks) bind(c, name="c_bf_get_layout")
+      implicit none
+      type(c_ptr), value :: bf_Cptr
+      integer :: level_butterfly, level_half, M, N, M_loc, N_loc, nlevels, nblocks
+      type(matrixblock), pointer :: blocks
+      integer :: l
+
+      call c_f_pointer(bf_Cptr, blocks)
+      level_butterfly = blocks%level_butterfly
+      level_half = blocks%level_half
+      M = blocks%M; N = blocks%N
+      M_loc = blocks%M_loc; N_loc = blocks%N_loc
+      nlevels = level_butterfly + 2
+      nblocks = blocks%ButterflyV%nblk_loc + blocks%ButterflyU%nblk_loc
+      do l = 1, level_butterfly
+         nblocks = nblocks + blocks%ButterflyKerl(l)%nr*blocks%ButterflyKerl(l)%nc
+      enddo
+   end subroutine C_BF_Get_Layout
+
+   !>**** The ranges and blocks whose sizes C_BF_Get_Layout reported.  Every
+   !> array is filled in the sweep order V, Kerl(1..level_butterfly), U, the
+   !> blocks of a level row major (i*nc + j), matching how the caller indexes
+   !> them.  blk_ptr is C_NULL_PTR where a local block is absent.
+   subroutine C_BF_Get_Blocks(bf_Cptr, lvl_nr, lvl_nc, lvl_idxr, lvl_idxc, lvl_incr, lvl_incc, blk_rows, blk_cols, blk_ptr) bind(c, name="c_bf_get_blocks")
+      implicit none
+      type(c_ptr), value :: bf_Cptr
+      integer :: lvl_nr(*), lvl_nc(*), lvl_idxr(*), lvl_idxc(*), lvl_incr(*), lvl_incc(*)
+      integer :: blk_rows(*), blk_cols(*)
+      type(c_ptr) :: blk_ptr(*)
+      type(matrixblock), pointer :: blocks
+      integer :: l, i, j, at, lv
+
+      call c_f_pointer(bf_Cptr, blocks)
+      at = 0
+      lv = 0
+
+      !>**** V: one row of nblk_loc blocks
+      lv = lv + 1
+      lvl_nr(lv) = 1; lvl_nc(lv) = blocks%ButterflyV%nblk_loc
+      lvl_idxr(lv) = 1; lvl_incr(lv) = 1
+      lvl_idxc(lv) = blocks%ButterflyV%idx; lvl_incc(lv) = blocks%ButterflyV%inc
+      do j = 1, blocks%ButterflyV%nblk_loc
+         at = at + 1
+         if (associated(blocks%ButterflyV%blocks(j)%matrix)) then
+            blk_rows(at) = size(blocks%ButterflyV%blocks(j)%matrix, 1)
+            blk_cols(at) = size(blocks%ButterflyV%blocks(j)%matrix, 2)
+            blk_ptr(at) = c_loc(blocks%ButterflyV%blocks(j)%matrix(1, 1))
+         else
+            blk_rows(at) = 0; blk_cols(at) = 0; blk_ptr(at) = C_NULL_PTR
+         endif
+      enddo
+
+      !>**** the interior factors
+      do l = 1, blocks%level_butterfly
+         lv = lv + 1
+         lvl_nr(lv) = blocks%ButterflyKerl(l)%nr; lvl_nc(lv) = blocks%ButterflyKerl(l)%nc
+         lvl_idxr(lv) = blocks%ButterflyKerl(l)%idx_r; lvl_incr(lv) = blocks%ButterflyKerl(l)%inc_r
+         lvl_idxc(lv) = blocks%ButterflyKerl(l)%idx_c; lvl_incc(lv) = blocks%ButterflyKerl(l)%inc_c
+         do i = 1, blocks%ButterflyKerl(l)%nr
+            do j = 1, blocks%ButterflyKerl(l)%nc
+               at = at + 1
+               if (associated(blocks%ButterflyKerl(l)%blocks(i, j)%matrix)) then
+                  blk_rows(at) = size(blocks%ButterflyKerl(l)%blocks(i, j)%matrix, 1)
+                  blk_cols(at) = size(blocks%ButterflyKerl(l)%blocks(i, j)%matrix, 2)
+                  blk_ptr(at) = c_loc(blocks%ButterflyKerl(l)%blocks(i, j)%matrix(1, 1))
+               else
+                  blk_rows(at) = 0; blk_cols(at) = 0; blk_ptr(at) = C_NULL_PTR
+               endif
+            enddo
+         enddo
+      enddo
+
+      !>**** U: one column of nblk_loc blocks
+      lv = lv + 1
+      lvl_nr(lv) = blocks%ButterflyU%nblk_loc; lvl_nc(lv) = 1
+      lvl_idxr(lv) = blocks%ButterflyU%idx; lvl_incr(lv) = blocks%ButterflyU%inc
+      lvl_idxc(lv) = 1; lvl_incc(lv) = 1
+      do i = 1, blocks%ButterflyU%nblk_loc
+         at = at + 1
+         if (associated(blocks%ButterflyU%blocks(i)%matrix)) then
+            blk_rows(at) = size(blocks%ButterflyU%blocks(i)%matrix, 1)
+            blk_cols(at) = size(blocks%ButterflyU%blocks(i)%matrix, 2)
+            blk_ptr(at) = c_loc(blocks%ButterflyU%blocks(i)%matrix(1, 1))
+         else
+            blk_rows(at) = 0; blk_cols(at) = 0; blk_ptr(at) = C_NULL_PTR
+         endif
+      enddo
+   end subroutine C_BF_Get_Blocks
+
    subroutine C_BF_Construct_Init(M, N, M_loc, N_loc, nnsr, nnsc, mshr_Cptr, mshc_Cptr, bf_Cptr, option_Cptr, stats_Cptr, msh_Cptr, ker_Cptr, ptree_Cptr, C_FuncDistmn, C_FuncNearFar, C_QuantApp) bind(c, name="c_bf_construct_init")
       implicit none
       integer M, N
@@ -2802,7 +3877,7 @@ contains
       integer seed_myid(50)
       integer times(8)
       real(kind=8) t1, t2, error
-      integer ierr
+      integer ierr, gpu_info
 
       !>**** allocate BPACK solver structures
 
@@ -2827,7 +3902,11 @@ contains
       if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) " "
       if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) "FastMATVEC-based BF construction......"
 
-      call BF_randomized(blocks%pgno, blocks%level_butterfly, option%rank0, option%rankrate, blocks, ker, Bmatvec_user_C, error, 'CMatVec', option, stats, ptree, msh)
+      gpu_info = 1
+      if (BF_gpu_sketch_ok(blocks, option, ptree)) &
+         call BF_randomized_gpu(blocks, C_FuncBMatVec, c_loc(C_QuantApp), error, option, stats, ptree, msh, gpu_info)
+      if (gpu_info /= 0) &
+         call BF_randomized(blocks%pgno, blocks%level_butterfly, option%rank0, option%rankrate, blocks, ker, Bmatvec_user_C, error, 'CMatVec', option, stats, ptree, msh)
 
       call BF_ComputeMemory(blocks, stats%Mem_Comp_for)
 
@@ -2861,6 +3940,231 @@ contains
 
 
    end subroutine C_BF_Construct_Matvec_Compute
+
+!>**** C interface of a low-rank term added to every entry the next constructions of a matrix take
+   !> (c_bpack_construct_element_compute): its entries become A(i, j) + S(i, j), S the low-rank block bf on the
+   !> matrix's rows and columns and with its row layout (a c_bf_* block, e.g. from c_bf_schur_deterministic).
+   !> Each rank keeps its own rows of S's factors; the rows another rank needs come from their owners when it
+   !> needs them (BPACK_addend_fetch).  The GPU HODLR construction adds S on the device, the CPU constructions
+   !> when they take the entries (element_Zmn_blocklist_user).  Until c_bpack_clear_entry_addend
+   !> @param ker_Cptr: the structure containing kernel quantities of the matrix (inout)
+   !> @param bf_Cptr: the low-rank block S (in)
+   !> @param ptree_Cptr: the structure containing process tree of S (in)
+   subroutine C_BPACK_Set_Entry_Addend(ker_Cptr, bf_Cptr, ptree_Cptr) bind(c, name="c_bpack_set_entry_addend")
+      implicit none
+      type(c_ptr) :: ker_Cptr, bf_Cptr, ptree_Cptr
+      type(kernelquant), pointer::ker
+      type(matrixblock), pointer::blocks
+      type(proctree), pointer::ptree
+      integer r, me, i, mloc, nloc
+
+      call c_f_pointer(ker_Cptr, ker)
+      call c_f_pointer(bf_Cptr, blocks)
+      call c_f_pointer(ptree_Cptr, ptree)
+      call BPACK_require(blocks%level_butterfly == 0, 'c_bpack_set_entry_addend: the block must be low rank')
+      if (allocated(ker%addend)) deallocate (ker%addend)
+      allocate (ker%addend)
+      r = size(blocks%ButterflyU%blocks(1)%matrix, 2)
+      ker%addend%r = r
+      ker%addend%head = ptree%pgrp(blocks%pgno)%head
+      ker%addend%mp = blocks%M_p
+      ker%addend%np = blocks%N_p
+      me = ptree%MyID - ker%addend%head + 1
+      mloc = blocks%M_loc
+      nloc = blocks%N_loc
+      allocate (ker%addend%u(max(mloc, 1), r), ker%addend%v(max(nloc, 1), r))
+      allocate (ker%addend%urow(max(mloc, 1)), ker%addend%vrow(max(nloc, 1)))
+      allocate (ker%addend%umap(blocks%M), ker%addend%vmap(blocks%N))
+      ker%addend%umap = 0
+      ker%addend%vmap = 0
+      if (mloc > 0) ker%addend%u(1:mloc, :) = blocks%ButterflyU%blocks(1)%matrix(1:mloc, 1:r)
+      if (nloc > 0) ker%addend%v(1:nloc, :) = blocks%ButterflyV%blocks(1)%matrix(1:nloc, 1:r)
+      do i = 1, mloc
+         ker%addend%urow(i) = blocks%M_p(me, 1) + i - 1
+         ker%addend%umap(ker%addend%urow(i)) = i
+      enddo
+      do i = 1, nloc
+         ker%addend%vrow(i) = blocks%N_p(me, 1) + i - 1
+         ker%addend%vmap(ker%addend%vrow(i)) = i
+      enddo
+      ker%addend%nu = mloc
+      ker%addend%nu_loc = mloc
+      ker%addend%nv = nloc
+      ker%addend%nv_loc = nloc
+   end subroutine C_BPACK_Set_Entry_Addend
+
+   !> C interface: the matrix's low-rank entry term (c_bpack_set_entry_addend) removed
+   !> @param ker_Cptr: the structure containing kernel quantities of the matrix (inout)
+   subroutine C_BPACK_Clear_Entry_Addend(ker_Cptr) bind(c, name="c_bpack_clear_entry_addend")
+      implicit none
+      type(c_ptr) :: ker_Cptr
+      type(kernelquant), pointer::ker
+
+      call c_f_pointer(ker_Cptr, ker)
+      if (allocated(ker%addend)) deallocate (ker%addend)
+   end subroutine C_BPACK_Clear_Entry_Addend
+
+!>**** C interface of the Schur update S = -F21*inv(F11)*F12 of a sparse front, computed from the
+   !> factors of low-rank F21 = U21*V21^T and F12 = U12*V12^T (butterflies are not supported yet):
+   !> S = -U21*(V21^T*inv(F11)*U12)*V12^T, one solve with F11 on the rank(F12) columns of U12 (on the
+   !> GPU for a GPU HODLR) instead of the randomized sampling of C_BF_Construct_Matvec_Compute, then a
+   !> recompression to option%tol_rand of S: for a GPU HODLR F11 on the GPUs of its state, by TSQRs
+   !> (BF_gpu_schur_recompress), else on the CPU. The blocks are stored unscaled (scale_factor 1).
+   !> @param bf21_Cptr: the block F21, its rows S's rows and its columns F11's rows (in)
+   !> @param bf12_Cptr: the block F12, its rows F11's rows and its columns S's columns (in)
+   !> @param bmat11_Cptr: the factored F11 (in)
+   !> @param option11_Cptr: the structure containing option of F11 (in)
+   !> @param stats11_Cptr: the structure containing statistics of F11, the solve counted as by C_BPACK_Inv_Mult (inout)
+   !> @param ptree11_Cptr: the structure containing process tree of F11 (in)
+   !> @param bfS_Cptr: the block S from C_BF_Construct_Init (inout)
+   !> @param optionS_Cptr: the structure containing option of S (in)
+   !> @param statsS_Cptr: the structure containing statistics of S (inout)
+   !> @param ptreeS_Cptr: the structure containing process tree of S (in)
+   subroutine C_BF_Schur_Deterministic(bf21_Cptr, bf12_Cptr, bmat11_Cptr, option11_Cptr, stats11_Cptr, ptree11_Cptr, bfS_Cptr, optionS_Cptr, statsS_Cptr, ptreeS_Cptr) bind(c, name="c_bf_schur_deterministic")
+      implicit none
+      type(c_ptr) :: bf21_Cptr, bf12_Cptr, bmat11_Cptr, option11_Cptr, stats11_Cptr, ptree11_Cptr
+      type(c_ptr) :: bfS_Cptr, optionS_Cptr, statsS_Cptr, ptreeS_Cptr
+
+      type(matrixblock), pointer::blocks21, blocks12, blocks
+      type(Bmatrix), pointer::bmat11
+      type(Hoption), pointer::option, option11
+      type(Hstat), pointer::stats
+      type(proctree), pointer::ptree
+      character(kind=c_char, len=1) :: transN(1)
+      integer n11, M_loc, N_loc, r12, r21, r0, ku, kv, mn, rank, i, comm, ierr
+      DT, allocatable::W(:, :), Cmat(:, :), U0(:, :), V0(:, :), QU(:, :), QV(:, :), RU(:, :), RV(:, :), core(:, :), UU(:, :), VV(:, :)
+      DTR, allocatable::Singular(:)
+      real(kind=8) t1, t2, flop, flops
+
+      call c_f_pointer(bf21_Cptr, blocks21)
+      call c_f_pointer(bf12_Cptr, blocks12)
+      call c_f_pointer(bfS_Cptr, blocks)
+      call c_f_pointer(optionS_Cptr, option)
+      call c_f_pointer(statsS_Cptr, stats)
+      call c_f_pointer(ptreeS_Cptr, ptree)
+
+      call BPACK_require(blocks21%level_butterfly == 0 .and. blocks12%level_butterfly == 0 .and. blocks%level_butterfly == 0, &
+                         'c_bf_schur_deterministic: F21, F12 and S must be low-rank blocks (butterflies are not supported yet)')
+      call BPACK_require(blocks12%M_loc == blocks21%N_loc .and. blocks21%M_loc == blocks%M_loc .and. blocks12%N_loc == blocks%N_loc, &
+                         'c_bf_schur_deterministic: the local rows and columns of F21, F12 and S do not match')
+
+      t1 = MPI_Wtime()
+      flops = 0
+      comm = ptree%pgrp(blocks%pgno)%Comm
+      n11 = blocks12%M_loc
+      M_loc = blocks%M_loc
+      N_loc = blocks%N_loc
+      r12 = size(blocks12%ButterflyU%blocks(1)%matrix, 2)
+      r21 = size(blocks21%ButterflyU%blocks(1)%matrix, 2)
+
+      !>**** W = inv(F11)*U12, then Cmat = V21^T*W
+      allocate (W(n11, r12))
+      transN(1) = 'N'
+      call C_BPACK_Inv_Mult(transN, blocks12%ButterflyU%blocks(1)%matrix, W, n11, n11, r12, bmat11_Cptr, option11_Cptr, stats11_Cptr, ptree11_Cptr)
+      allocate (Cmat(r21, r12))
+      Cmat = 0
+      if (n11 > 0) then
+         call gemmf90(blocks21%ButterflyV%blocks(1)%matrix, n11, W, n11, Cmat, r21, 'T', 'N', r21, r12, n11, BPACK_cone, BPACK_czero, flop=flop)
+         flops = flops + flop
+      endif
+      call MPI_ALLREDUCE(MPI_IN_PLACE, Cmat, r21*r12, MPI_DT, MPI_SUM, comm, ierr)
+      deallocate (W)
+
+      call c_f_pointer(bmat11_Cptr, bmat11)
+      call c_f_pointer(option11_Cptr, option11)
+      if (c_associated(bmat11%gpu) .and. option11%HODLR_use_gpu > 0) then
+         !>**** F11 on the GPU: the recompression of S on the GPUs (TSQRs of U0 and of V0 times its R)
+         call BF_gpu_schur_recompress(bmat11%gpu, blocks21, blocks12, Cmat, blocks, option, ptree, rank, flop)
+         flops = flops + flop
+         deallocate (Cmat)
+      else
+         !>**** S = U0*V0^T, through the smaller of rank(F12) and rank(F21)
+         r0 = min(r12, r21)
+         allocate (U0(M_loc, r0), V0(N_loc, r0))
+         if (r12 <= r21) then
+            if (M_loc > 0) then
+               call gemmf90(blocks21%ButterflyU%blocks(1)%matrix, M_loc, Cmat, r21, U0, M_loc, 'N', 'N', M_loc, r12, r21, -BPACK_cone, BPACK_czero, flop=flop)
+               flops = flops + flop
+            endif
+            V0 = blocks12%ButterflyV%blocks(1)%matrix
+         else
+            U0 = -blocks21%ButterflyU%blocks(1)%matrix
+            if (N_loc > 0) then
+               call gemmf90(blocks12%ButterflyV%blocks(1)%matrix, N_loc, Cmat, r21, V0, N_loc, 'N', 'T', N_loc, r21, r12, BPACK_cone, BPACK_czero, flop=flop)
+               flops = flops + flop
+            endif
+         endif
+         deallocate (Cmat)
+
+         !>**** recompression: U0 = QU*RU and V0 = QV*RV with orthonormal QU and QV, then the SVD of RU*RV^T
+         allocate (QU(M_loc, r0), QV(N_loc, r0))
+         QU = U0
+         call PComputeRange(blocks%M_p, r0, QU, ku, BPACK_SafeEps, ptree, blocks%pgno, Flops=flop)
+         flops = flops + flop
+         QV = V0
+         call PComputeRange(blocks%N_p, r0, QV, kv, BPACK_SafeEps, ptree, blocks%pgno, Flops=flop)
+         flops = flops + flop
+         allocate (RU(ku, r0), RV(kv, r0))
+         RU = 0
+         RV = 0
+         if (M_loc > 0) then
+            call gemmf90(QU, M_loc, U0, M_loc, RU, ku, 'C', 'N', ku, r0, M_loc, BPACK_cone, BPACK_czero, flop=flop)
+            flops = flops + flop
+         endif
+         if (N_loc > 0) then
+            call gemmf90(QV, N_loc, V0, N_loc, RV, kv, 'C', 'N', kv, r0, N_loc, BPACK_cone, BPACK_czero, flop=flop)
+            flops = flops + flop
+         endif
+         call MPI_ALLREDUCE(MPI_IN_PLACE, RU, ku*r0, MPI_DT, MPI_SUM, comm, ierr)
+         call MPI_ALLREDUCE(MPI_IN_PLACE, RV, kv*r0, MPI_DT, MPI_SUM, comm, ierr)
+         deallocate (U0, V0)
+         allocate (core(ku, kv))
+         call gemmf90(RU, ku, RV, kv, core, ku, 'N', 'T', ku, kv, r0, BPACK_cone, BPACK_czero, flop=flop)
+         flops = flops + flop
+         deallocate (RU, RV)
+
+         ! the truncation on one rank, so that every rank keeps the same rank
+         mn = min(ku, kv)
+         allocate (UU(ku, mn), VV(mn, kv), Singular(mn))
+         if (ptree%MyID == ptree%pgrp(blocks%pgno)%head) then
+            call SVD_Truncate(core, ku, kv, mn, UU, VV, Singular, option%tol_rand, BPACK_SafeUnderflow, rank, flop=flop)
+            flops = flops + flop
+         endif
+         call MPI_Bcast(rank, 1, MPI_INTEGER, 0, comm, ierr)
+         call MPI_Bcast(UU, ku*mn, MPI_DT, 0, comm, ierr)
+         call MPI_Bcast(VV, mn*kv, MPI_DT, 0, comm, ierr)
+         call MPI_Bcast(Singular, mn, MPI_DTR, 0, comm, ierr)
+         deallocate (core)
+         do i = 1, rank
+            UU(:, i) = UU(:, i)*Singular(i)
+         enddo
+
+         !>**** S = (QU*UU*Sigma)*(QV*VV^T)^T
+         call BF_lr_factors_alloc(blocks, rank, option)
+         if (M_loc > 0) then
+            call gemmf90(QU, M_loc, UU, ku, blocks%ButterflyU%blocks(1)%matrix, M_loc, 'N', 'N', M_loc, rank, ku, BPACK_cone, BPACK_czero, flop=flop)
+            flops = flops + flop
+         endif
+         if (N_loc > 0) then
+            call gemmf90(QV, N_loc, VV, mn, blocks%ButterflyV%blocks(1)%matrix, N_loc, 'N', 'T', N_loc, rank, kv, BPACK_cone, BPACK_czero, flop=flop)
+            flops = flops + flop
+         endif
+         deallocate (QU, QV, UU, VV, Singular)
+      endif
+
+      t2 = MPI_Wtime()
+      if (.not. allocated(stats%rankmax_of_level)) allocate (stats%rankmax_of_level(0:0))
+      if (.not. allocated(stats%rankmax_of_level_global)) allocate (stats%rankmax_of_level_global(0:0))
+      stats%rankmax_of_level(0) = blocks%rankmax
+      stats%rankmax_of_level_global(0) = stats%rankmax_of_level(0)
+      call BF_ComputeMemory(blocks, stats%Mem_Comp_for)
+      stats%Mem_Fill = stats%Mem_Comp_for + stats%Mem_Direct_for
+      call LogMemory(stats, stats%Mem_Fill)
+      stats%Time_Fill = stats%Time_Fill + t2 - t1
+      stats%Flop_Fill = stats%Flop_Fill + flops
+      if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) "Deterministic Schur update of rank", rank, "from ranks", r21, r12, "in", t2 - t1, 'Seconds'
+
+   end subroutine C_BF_Schur_Deterministic
 
 !>**** C interface of BF construction via entry extraction
    !> @param bf_Cptr: the structure containing the block (inout)
@@ -2901,6 +4205,8 @@ contains
       integer ierr,pp,knn_tmp
       integer:: boundary_map(1,1)
       integer groupm_start, Nboundall,Ninadmissible
+      integer(c_int) :: gpu_dim
+      real(c_double) :: gpu_warm
 
       !>**** allocate BPACK solver structures
 
@@ -2910,6 +4216,26 @@ contains
       call c_f_pointer(msh_Cptr, msh)
       call c_f_pointer(bf_Cptr, blocks)
       call c_f_pointer(ker_Cptr, ker)
+      !>**** a GPU evaluator registered for the butterfly (c_bf_set_gpu_*)
+      !> gives its entries on the device: bound here, while the mesh still has
+      !> its points, and warmed up outside the construction's time.  Either
+      !> option asks for the GPU, as for BF_gpu_rankreveal_ok: a STRUMPACK H2
+      !> front's F12 and F21 carry H2_use_gpu and HODLR_use_gpu 0.
+      ker%gpu_entries = c_null_ptr
+      gpu_warm = 0
+      if ((option%HODLR_use_gpu > 0 .or. option%H2_use_gpu > 0) .and. BPACK_gpu_available()) then
+         if (allocated(msh%xyz)) then
+            gpu_dim = size(msh%xyz, 1)
+            call c_bf_gpu_entries(bf_Cptr, blocks%M, blocks%N, gpu_dim, c_loc(msh%xyz(1, lbound(msh%xyz, 2))), &
+                                  ker%gpu_entries, gpu_warm)
+         else
+            gpu_dim = 0
+            call c_bf_gpu_entries(bf_Cptr, blocks%M, blocks%N, gpu_dim, c_null_ptr, ker%gpu_entries, gpu_warm)
+         endif
+         stats%Time_GPU_Warmup = stats%Time_GPU_Warmup + gpu_warm
+         if (c_associated(ker%gpu_entries) .and. ptree%MyID == Main_ID .and. option%verbosity >= 0) &
+            write (*, *) 'the entries from the GPU evaluator, its warm-up', gpu_warm, 'Seconds (not in the time below)'
+      endif
       if (allocated(msh%xyz)) deallocate (msh%xyz)
       ! !>**** register the user-defined function and type in ker
       ker%C_QuantApp => C_QuantApp
@@ -2944,6 +4270,9 @@ contains
             option%tol_comp=option%tol_comp/5
             call BF_sym2asym(blocks)
          endif
+      elseif (BF_gpu_construct_ok(blocks, option)) then
+         call BF_gpu_construct(blocks, option, stats, msh, ker, ptree)
+         call BF_ComputeMemory(blocks, Memory)
       else
          call BF_compress_NlogN(blocks, boundary_map, Nboundall, Ninadmissible, groupm_start, option, Memory, stats, msh, ker, ptree, 1)
       end if
@@ -2971,6 +4300,7 @@ contains
       call LogMemory(stats, stats%Mem_Fill)
       stats%Time_Fill = stats%Time_Fill + t2 - t1
       ! stats%Flop_Fill = stats%Flop_Fill + stats%Flop_Tmp ! Flop_Fill already counted in BF_compress_NlogN
+      ker%gpu_entries = c_null_ptr  ! (bound for this construction only)
       !>**** return the C address of BPACK structures to C caller
       bf_Cptr = c_loc(blocks)
       option_Cptr = c_loc(option)
@@ -3346,7 +4676,7 @@ contains
          do ll = 0, maxlevel - 1
             do gg = 2**ll, 2**(ll + 1) - 1
                call assert(tails(gg) > heads(gg), 'detected zero-sized group in simple diagonal split')
-               mid = (heads(gg) + tails(gg))/2
+               mid = heads(gg) + (tails(gg) - heads(gg))/2  ! (heads + tails overflows a 32-bit integer near 2^31 points)
                heads(2*gg) = heads(gg)
                tails(2*gg) = mid
                heads(2*gg + 1) = mid + 1
@@ -3410,14 +4740,14 @@ contains
                   xyzmax = -1d300
                   do idx = heads(gg), tails(gg)
                      do dim_i = 1, Dimn
-                        xyzmax(dim_i) = max(xyzmax(dim_i), Locs((new2old(idx) - 1)*Dimn + dim_i))
-                        xyzmin(dim_i) = min(xyzmin(dim_i), Locs((new2old(idx) - 1)*Dimn + dim_i))
+                        xyzmax(dim_i) = max(xyzmax(dim_i), Locs(int(new2old(idx) - 1, 8)*Dimn + dim_i))
+                        xyzmin(dim_i) = min(xyzmin(dim_i), Locs(int(new2old(idx) - 1, 8)*Dimn + dim_i))
                      enddo
                   enddo
                   xyzrange = xyzmax - xyzmin
                   sortdirec = maxloc(xyzrange, 1)
                   do idx = heads(gg), tails(gg)
-                     distance(idx - heads(gg) + 1) = Locs((new2old(idx) - 1)*Dimn + sortdirec)
+                     distance(idx - heads(gg) + 1) = Locs(int(new2old(idx) - 1, 8)*Dimn + sortdirec)
                   enddo
                endif
 
@@ -3525,7 +4855,7 @@ contains
                lo = 1
                hi = N + 1
                do while (lo < hi)
-                  mid = (lo + hi)/2
+                  mid = lo + (hi - lo)/2
                   if (ScatterTensor(mid) < tensor_idx) then
                      lo = mid + 1
                   else
@@ -3541,7 +4871,7 @@ contains
                lo = 1
                hi = ngroup
                do while (lo < hi)
-                  mid = (lo + hi)/2
+                  mid = lo + (hi - lo)/2
                   group_idx = ngroup + mid - 1
                   if (group_tail(group_idx) < new_idx) then
                      lo = mid + 1
@@ -3929,7 +5259,8 @@ contains
       implicit none
       real(kind=8) t1, t2
       integer Ninloc, Noutloc, Ncol
-      DT::xin(Ninloc, Ncol), xout(Noutloc, Ncol)
+      DT, target::xin(Ninloc, Ncol), xout(Noutloc, Ncol)
+      DT, allocatable::xconj(:, :)
 
       character(kind=c_char, len=1) :: trans(*)
       type(c_ptr), intent(in) :: bf_for_Cptr
@@ -3944,6 +5275,8 @@ contains
       type(matrixblock), pointer::blocks
 
       type(proctree), pointer::ptree
+      integer(c_int) :: gpu_info
+      real(c_double) :: gpu_flops
 
       t1 = MPI_Wtime()
 
@@ -4003,16 +5336,42 @@ contains
       stats%Time_C_Mult_FFT_Multiply = 0
       stats%Time_C_Mult_FFT_Backward = 0
       stats%Time_C_Mult_FFT_Output = 0
+      !>**** on the device when the options ask for it (GPU_BACKEND/bf_gpu),
+      !> which writes all of xout; gpu_info 1: it declined, or was not asked,
+      !> and the host runs it.  The two whole-array passes over xout (the
+      !> zeroing, the scale_factor) are serial and cost more than the device
+      !> product itself at 64+ columns, so neither runs when it changes nothing.
+      gpu_info = 1
+      if (BF_gpu_mult_ok(blocks, option)) then
+         call c_bf_gpu_mult_host(bf_for_Cptr, ptree_Cptr, trans(1), Ncol, c_loc(xin), Ninloc, &
+                                 c_loc(xout), Noutloc, gpu_flops, gpu_info)
+         if (gpu_info == 0) stats%Flop_Tmp = stats%Flop_Tmp + gpu_flops
+      endif
+      if (gpu_info /= 0) then
       xout = 0
       if (trim(str) == 'N') then
-         call BF_block_MVP_dat(blocks, trim(str), Noutloc, Ninloc, Ncol, xin, Ninloc, xout,Noutloc, BPACK_cone, BPACK_czero, ptree, stats)
+         call BF_block_MVP_dat(blocks, 'N', Noutloc, Ninloc, Ncol, xin, Ninloc, xout,Noutloc, BPACK_cone, BPACK_czero, ptree, stats)
+      elseif (trim(str) == 'T') then
+         call BF_block_MVP_dat(blocks, 'T', Ninloc, Noutloc, Ncol, xin, Ninloc, xout, Noutloc, BPACK_cone, BPACK_czero, ptree, stats)
       else
-         call BF_block_MVP_dat(blocks, trim(str), Ninloc, Noutloc, Ncol, xin, Ninloc, xout, Noutloc, BPACK_cone, BPACK_czero, ptree, stats)
+         !>**** the host's sweeps take 'N' and 'T' only: op^H x = conj(op^T conj(x)),
+         !> through a copy, since xin is the caller's
+         call BPACK_require(trim(str) == 'C', 'C_BF_Mult: trans must be N, T or C')
+#if DAT==0 || DAT==2
+         allocate (xconj(Ninloc, Ncol))
+         xconj = conjg(xin)
+         call BF_block_MVP_dat(blocks, 'T', Ninloc, Noutloc, Ncol, xconj, Ninloc, xout, Noutloc, BPACK_cone, BPACK_czero, ptree, stats)
+         xout = conjg(xout)
+         deallocate (xconj)
+#else
+         call BF_block_MVP_dat(blocks, 'T', Ninloc, Noutloc, Ncol, xin, Ninloc, xout, Noutloc, BPACK_cone, BPACK_czero, ptree, stats)
+#endif
+      endif
       endif
 
       t2 = MPI_Wtime()
 
-      xout = xout/option%scale_factor
+      if (option%scale_factor /= 1d0) xout = xout/option%scale_factor
 
       stats%Time_C_Mult_Wrapper = stats%Time_C_Mult_Wrapper + t2 - t1
       stats%Time_C_Mult = stats%Time_C_Mult + t2 - t1
@@ -4186,6 +5545,9 @@ contains
       type(proctree), pointer::ptree
       type(mesh), pointer::msh
       real(kind=8) t1, t2
+      integer(c_int) :: gpu_info
+      real(c_double) :: gpu_flops
+      type(c_ptr) :: gpu_dat
 
       t1 = MPI_Wtime()
 
@@ -4198,6 +5560,34 @@ contains
       stats%Flop_C_Extract = 0
       stats%Time_C_Extract = 0
 
+      !>**** on the device when the options ask for it and it can
+      !> (GPU_BACKEND/bf_gpu/bf_extract.hpp); gpu_info 1: the host runs it
+      gpu_info = 1
+      if (BF_gpu_extract_ok(blocks_o, option)) then
+         gpu_dat = c_null_ptr
+         if (Nalldat_loc > 0) gpu_dat = c_loc(alldat_loc(1))
+         call c_bf_gpu_extract(block_Cptr, ptree_Cptr, Ninter, allrows, allcols, rowidx, colidx, pgidx, Npmap, &
+                               pmaps, gpu_dat, Nalldat_loc, gpu_flops, gpu_info)
+         if (gpu_info == 0) stats%Flop_Tmp = gpu_flops
+      endif
+      !>**** on several ranks, every intersection whole to one rank (1 x 1
+      !> grids): this rank's rows on the device, sent straight to the owners
+      !> (BF_extract_owned_gpu); the same choice on every rank of the group
+      if (gpu_info /= 0 .and. ptree%pgrp(blocks_o%pgno)%nproc > 1 .and. blocks_o%style /= 1) then
+         if (BF_gpu_extract_ok(blocks_o, option)) then
+            if (all(pmaps(:, 1) == 1) .and. all(pmaps(:, 2) == 1)) then
+               allocate (allrows1(max(sum(rowidx), 1)), allcols1(max(sum(colidx), 1)), pgidx1(max(Ninter, 1)))
+               if (sum(rowidx) > 0) allrows1(1:sum(rowidx)) = allrows(1:sum(rowidx))
+               if (sum(colidx) > 0) allcols1(1:sum(colidx)) = allcols(1:sum(colidx)) + blocks_o%M
+               if (Ninter > 0) pgidx1(1:Ninter) = pgidx(1:Ninter) + 1
+               call BF_extract_owned_gpu(blocks_o, ptree, msh, stats, Ninter, allrows1, allcols1, rowidx, colidx, &
+                                         pgidx1, Npmap, pmaps, alldat_loc, gpu_info)
+               deallocate (allrows1, allcols1, pgidx1)
+            endif
+         endif
+      endif
+
+      if (gpu_info /= 0) then
       idx_row = sum(rowidx)
       allocate (allrows1(idx_row))
       allrows1 = allrows
@@ -4220,6 +5610,7 @@ contains
       deallocate (allrows1)
       deallocate (allcols1)
       deallocate (pgidx1)
+      endif
 
       t2 = MPI_Wtime()
 
@@ -4246,7 +5637,7 @@ contains
    !> @param Nallrows: total number of rows
    !> @param Nallcols: total number of columns
    !> @param Nalldat_loc: total number of local entries
-   subroutine C_BPACK_ExtractElement(bmat_Cptr, option_Cptr, msh_Cptr, stats_Cptr, ptree_Cptr, Ninter, Nallrows, Nallcols, Nalldat_loc, allrows, allcols, alldat_loc, rowidx, colidx, pgidx, Npmap, pmaps) bind(c, name="c_bpack_extractelement")
+   subroutine C_BPACK_ExtractElement(bmat_Cptr, option_Cptr, msh_Cptr, stats_Cptr, ptree_Cptr, Ninter, Nallrows, Nallcols, Nalldat_loc, allrows, allcols, alldat_loc, rowidx, colidx, pgidx, Npmap, pmaps) bind(c, name="c_bpack_extractelement_fortran")
       implicit none
       type(c_ptr), intent(in) :: bmat_Cptr
       type(c_ptr), intent(in) :: ptree_Cptr
@@ -4302,6 +5693,65 @@ contains
 
    end subroutine C_BPACK_ExtractElement
 
+!>**** C interface of parallel extraction of a list of intersections from a Bmat matrix built on a subset of the caller's ranks
+   !> The arguments as in C_BPACK_ExtractElement (a call of the block extraction callback with elem_extract=1, each
+   !> intersection owned by one rank), collective over the caller's process tree ptree_caller_Cptr; bmat_Cptr,
+   !> option_Cptr, msh_Cptr, stats_Cptr and ptree_Cptr are the source matrix's, null on the caller's ranks outside it
+   !> (BPACK_ExtractElement_Bridge)
+   subroutine C_BPACK_ExtractElement_Bridge(bmat_Cptr, option_Cptr, msh_Cptr, stats_Cptr, ptree_Cptr, ptree_caller_Cptr, Ninter, Nallrows, Nallcols, Nalldat_loc, allrows, allcols, alldat_loc, rowidx, colidx, pgidx, Npmap, pmaps) bind(c, name="c_bpack_extractelement_bridge_fortran")
+      implicit none
+      type(c_ptr), intent(in) :: bmat_Cptr
+      type(c_ptr), intent(in) :: ptree_Cptr
+      type(c_ptr), intent(in) :: option_Cptr
+      type(c_ptr), intent(in) :: msh_Cptr
+      type(c_ptr), intent(in) :: stats_Cptr
+      type(c_ptr), intent(in) :: ptree_caller_Cptr
+
+      type(Hoption), pointer::option
+      type(Hstat), pointer::stats
+      type(Bmatrix), pointer::bmat
+      type(proctree), pointer::ptree, ptree_caller
+      type(mesh), pointer::msh
+      integer*8 Nalldat_loc
+      integer Nallrows, Nallcols
+      integer:: allrows(Nallrows), allcols(Nallcols)
+      integer, allocatable:: pgidx1(:)
+      integer:: Ninter
+      DT,target::alldat_loc(Nalldat_loc)
+      integer::colidx(Ninter), rowidx(Ninter), pgidx(Ninter)
+      integer::Npmap, pmaps(Npmap, 3)
+      real(kind=8) t1, t2
+
+      t1 = MPI_Wtime()
+
+      nullify (bmat, option, stats, ptree, msh)
+      if (c_associated(bmat_Cptr)) then
+         call c_f_pointer(bmat_Cptr, bmat)
+         call c_f_pointer(option_Cptr, option)
+         call c_f_pointer(stats_Cptr, stats)
+         call c_f_pointer(ptree_Cptr, ptree)
+         call c_f_pointer(msh_Cptr, msh)
+         stats%Flop_C_Extract = 0
+         stats%Time_C_Extract = 0
+      endif
+      call c_f_pointer(ptree_caller_Cptr, ptree_caller)
+
+      allocate (pgidx1(Ninter))
+      pgidx1 = pgidx + 1
+
+      call BPACK_ExtractElement_Bridge(bmat, option, msh, stats, ptree, ptree_caller, Ninter, allrows, allcols, alldat_loc, rowidx, colidx, pgidx1, Npmap, pmaps)
+
+      deallocate (pgidx1)
+
+      t2 = MPI_Wtime()
+
+      if (associated(stats)) then
+         stats%Time_C_Extract = stats%Time_C_Extract + t2 - t1
+         stats%Flop_C_Extract = stats%Flop_C_Extract + stats%Flop_Tmp
+      endif
+
+   end subroutine C_BPACK_ExtractElement_Bridge
+
 !>**** C interface of BPACK-vector multiplication
    !> @param xin: input vector
    !> @param Ninloc: size of local input vectors
@@ -4350,6 +5800,13 @@ contains
       call c_f_pointer(option_Cptr, option)
       call c_f_pointer(stats_Cptr, stats)
       call c_f_pointer(ptree_Cptr, ptree)
+
+      !>**** format 7 (H2): applied by the C++ wrapper, as when a C++ caller
+      !> reaches it directly, so the stats below are left to that path too
+      if (option%format == H2) then
+         call c_bpack_h2_mult(trans, xin, xout, Ninloc, Noutloc, Ncol, bmat_Cptr, option_Cptr, stats_Cptr, ptree_Cptr)
+         return
+      endif
 
       stats%Flop_C_Mult = 0
       stats%Time_C_Mult = 0
@@ -4572,7 +6029,7 @@ contains
    !> @param stats_Cptr: the structure containing statistics
    !> @param ptree_Cptr: the structure containing process tree
    !> @param trans: 'C', 'T' or 'N'
-   subroutine C_BPACK_Inv_Mult(trans, xin, xout, Ninloc, Noutloc, Ncol, bmat_Cptr, option_Cptr, stats_Cptr, ptree_Cptr) bind(c, name="c_bpack_inv_mult")
+   subroutine C_BPACK_Inv_Mult(trans, xin, xout, Ninloc, Noutloc, Ncol, bmat_Cptr, option_Cptr, stats_Cptr, ptree_Cptr) bind(c, name="c_bpack_inv_mult_fortran")
       implicit none
       real(kind=8) t1, t2
       integer Ninloc, Noutloc, Ncol
@@ -4607,6 +6064,13 @@ contains
       call c_f_pointer(option_Cptr, option)
       call c_f_pointer(stats_Cptr, stats)
       call c_f_pointer(ptree_Cptr, ptree)
+
+      !>**** format 7 (H2): applied by the C++ wrapper, as when a C++ caller
+      !> reaches it directly, so the stats below are left to that path too
+      if (option%format == H2) then
+         call c_bpack_h2_inv_mult(trans, xin, xout, Ninloc, Noutloc, Ncol, bmat_Cptr, option_Cptr, stats_Cptr, ptree_Cptr)
+         return
+      endif
 
       stats%Flop_C_Mult = 0
       stats%Time_C_Mult = 0
@@ -4763,6 +6227,10 @@ contains
          bmat_Cptr = c_null_ptr
          return
       end if
+      if (c_associated(bmat%dist64)) then
+         call c_bpack_dist64_delete(bmat%dist64)
+         bmat%dist64 = c_null_ptr
+      end if
       call BPACK_delete(bmat)
       deallocate (bmat)
       bmat_Cptr = c_null_ptr
@@ -4777,6 +6245,9 @@ contains
       type(matrixblock), pointer::blocks
 
       call c_f_pointer(bf_Cptr, blocks)
+      !>**** the device copy goes with it (keyed on its address, which a later
+      !> block may reuse); nothing to do when it never had one
+      if (BPACK_gpu_available()) call c_bf_gpu_release(bf_Cptr)
       call BF_delete(blocks, 1)
       deallocate (blocks)
       bf_Cptr = c_null_ptr

@@ -321,6 +321,53 @@ if(MAGMA_FOUND)
   set(CMAKE_C_FLAGS "-DHAVE_MAGMA ${CMAKE_C_FLAGS}")
 endif()
 
+#--------------------- H2 GPU backend ---------------------
+# GPU backend of the format-7 H2 Color factorization (C++ only; independent of
+# HAVE_MAGMA, which selects MAGMA kernels in the Fortran butterfly code).
+option(enable_h2_gpu "Build the GPU backend of the H2 Color factorization" OFF)
+if(enable_h2_gpu)
+  if(NOT enable_mpi)
+    message(FATAL_ERROR "enable_h2_gpu requires enable_mpi=ON")
+  endif()
+  if(NOT TPL_H2_MAGMA_LIBRARIES OR NOT TPL_H2_MAGMA_INCLUDE_DIRS)
+    message(FATAL_ERROR "enable_h2_gpu requires TPL_H2_MAGMA_LIBRARIES and TPL_H2_MAGMA_INCLUDE_DIRS")
+  endif()
+  find_package(CUDAToolkit REQUIRED)
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 80)  # A100
+  endif()
+  enable_language(CUDA)
+  message("-- Using H2 GPU backend: MAGMA '${TPL_H2_MAGMA_LIBRARIES}', CUDA ${CUDAToolkit_VERSION}, arch ${CMAKE_CUDA_ARCHITECTURES}")
+  set(CMAKE_CXX_FLAGS "-DH2_HAVE_GPU -DADD_ ${CMAKE_CXX_FLAGS}")
+  include_directories(${TPL_H2_MAGMA_INCLUDE_DIRS} ${CUDAToolkit_INCLUDE_DIRS})
+  set(H2_GPU_LIB ${TPL_H2_MAGMA_LIBRARIES} CUDA::cudart CUDA::cusolver CUDA::nvrtc CUDA::cuda_driver)
+  #--------------------- nvCOMP (optional) ---------------------
+  # Lossy Bitcomp compression of the H2 factors (X_NR is 86-88% of the factor
+  # bytes).  Optional: without it the factors are stored uncompressed, as
+  # before.  Both libraries are linked, so the host paths
+  # (bitcompHost*) are available as well as the device ones.
+  if(TPL_H2_NVCOMP_LIBRARIES AND TPL_H2_NVCOMP_INCLUDE_DIRS)
+    message("-- Using nvCOMP for H2 factor compression: '${TPL_H2_NVCOMP_LIBRARIES}'")
+    set(CMAKE_CXX_FLAGS "-DH2_HAVE_NVCOMP ${CMAKE_CXX_FLAGS}")
+    include_directories(${TPL_H2_NVCOMP_INCLUDE_DIRS})
+    list(APPEND H2_GPU_LIB ${TPL_H2_NVCOMP_LIBRARIES})
+  else()
+    message("-- H2 factor compression off (set TPL_H2_NVCOMP_LIBRARIES and TPL_H2_NVCOMP_INCLUDE_DIRS to enable)")
+  endif()
+  #--------------------- NCCL (optional) ---------------------
+  # The GPU butterfly's exchanges between GPUs (GPU_BACKEND/bf_gpu/bf_exchange.cu)
+  # through NCCL, on the stream, instead of GPU-aware MPI.  Optional: without
+  # it they stay on MPI.
+  if(TPL_NCCL_LIBRARIES AND TPL_NCCL_INCLUDE_DIRS)
+    message("-- Using NCCL for the GPU butterfly's exchanges: '${TPL_NCCL_LIBRARIES}'")
+    set(BPACK_HAVE_NCCL ON)
+    include_directories(${TPL_NCCL_INCLUDE_DIRS})
+    list(APPEND H2_GPU_LIB ${TPL_NCCL_LIBRARIES})
+  else()
+    message("-- The GPU butterfly's exchanges on MPI (set TPL_NCCL_LIBRARIES and TPL_NCCL_INCLUDE_DIRS for NCCL)")
+  endif()
+endif()
+
 #--------------------- ARPACK ---------------------
 if(enable_mpi)
 if(TPL_ARPACK_LIBRARIES)
@@ -458,6 +505,12 @@ if(enable_mpi)
 include_directories(${MPI_Fortran_INCLUDE_PATH})
 endif()
 include_directories(${TPL_LAPACK95_INCLUDE_DIRS})
+# bpack_gpu.h, included by the C wrapper headers (BPACK_wrapper.h)
+include_directories(${CMAKE_SOURCE_DIR}/GPU_INTERFACE)
+# the H2 code (h2_parallel/: core/, structured/, unstructured/) and the GPU
+# backends (GPU_BACKEND/: gpu_common/, h2_gpu/, hodlr_gpu/), included by path
+# from these roots (e.g. "core/tree.hpp", "gpu_common/device_heap.hpp")
+include_directories(${CMAKE_SOURCE_DIR}/h2_parallel ${CMAKE_SOURCE_DIR}/GPU_BACKEND)
 
 ######################################################################
 #
@@ -548,12 +601,90 @@ add_subdirectory(CPP_INTERFACE)
 
 include(GNUInstallDirs)
 
+set(H2_GPU_OBJECTS "")
+if (enable_h2_gpu)
+  # CUDA kernels of the H2 Color GPU backend (the rest is header-only C++)
+  # The text of the entry kernels (GPU_INTERFACE/bpack_gpu_kernels.cuh), which
+  # evaluator.cu compiles with NVRTC for entry evaluators given as source
+  # text; regenerated when the header changes.
+  file(READ ${CMAKE_SOURCE_DIR}/GPU_INTERFACE/bpack_gpu_kernels.cuh BPACK_GPU_KERNELS_TEXT)
+  configure_file(${CMAKE_SOURCE_DIR}/GPU_INTERFACE/bpack_gpu_kernels_source.h.in
+                 ${CMAKE_BINARY_DIR}/GPU_INTERFACE/bpack_gpu_kernels_source.h @ONLY)
+  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+               ${CMAKE_SOURCE_DIR}/GPU_INTERFACE/bpack_gpu_kernels.cuh)
+  add_library(h2_gpu_kernels OBJECT GPU_BACKEND/h2_gpu/device_kernels.cu
+                                    GPU_BACKEND/h2_gpu/device_id.cu
+                                    GPU_BACKEND/h2_gpu/device_adaptive.cu
+                                    GPU_BACKEND/h2_gpu/device_gemm.cu
+                                    GPU_BACKEND/h2_gpu/device_sketch.cu
+                                    GPU_BACKEND/h2_gpu/solve_kernels.cu
+                                    GPU_BACKEND/h2_gpu/h2_matvec_kernels.cu
+                                    GPU_BACKEND/h2_gpu/evaluator.cu)
+  set_target_properties(h2_gpu_kernels PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_compile_definitions(h2_gpu_kernels PRIVATE H2_HAVE_GPU)
+  target_include_directories(h2_gpu_kernels PRIVATE ${CMAKE_BINARY_DIR}/GPU_INTERFACE)
+  # --fmad=false (no fused multiply-add contraction) for the device ID only
+  # (device_id.cu), needed only by GPU H2 CA0 (replicated CA levels,
+  # H2_CA_owner_component 0): a ghost box is eliminated again on each rank
+  # that holds it and must give bitwise the same skeleton and factors as its
+  # owner's copy, while the device ID picks its launch variant (256 or 1024
+  # threads, cooperative) per batch.  Whether a*b+c is contracted to an FMA
+  # (one rounding instead of two) is the compiler's choice per template
+  # instance, so the variants could round differently; without contraction
+  # they give the same bits.  The flag applies to the whole file, so the
+  # device ID of Color levels also runs without FMA (a small cost, no
+  # accuracy effect); other GPU kernels and CPU code are not affected.
+  # The kernels of the adaptive ID rows (device_adaptive.cu, H2_ID_proxy 2)
+  # feed the same decisions, so they are compiled the same way.
+  set_source_files_properties(GPU_BACKEND/h2_gpu/device_id.cu
+                              GPU_BACKEND/h2_gpu/device_adaptive.cu PROPERTIES
+                              COMPILE_OPTIONS "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>")
+  # CUDA kernels of the HODLR GPU backend (GPU_BACKEND/hodlr_gpu/; the rest is header-only
+  # C++ used by SRC/BPACK_gpu_wrapper.cpp)
+  add_library(hodlr_gpu_kernels OBJECT GPU_BACKEND/hodlr_gpu/hodlr_kernels.cu)
+  set_target_properties(hodlr_gpu_kernels PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_compile_definitions(hodlr_gpu_kernels PRIVATE H2_HAVE_GPU)
+  target_include_directories(hodlr_gpu_kernels PRIVATE ${CMAKE_SOURCE_DIR}/GPU_BACKEND)
+  # CUDA kernels of the butterfly GPU backend (GPU_BACKEND/bf_gpu/; the rest is
+  # header-only C++ used by SRC/BPACK_gpu_wrapper.cpp).  bf_exchange.cu mirrors
+  # the sweep's inter-level exchanges and so needs the MPI headers, which the
+  # Cray compiler wrapper gives the C++ sources but not nvcc.
+  add_library(bf_gpu_kernels OBJECT GPU_BACKEND/bf_gpu/bf_id.cu
+                                    GPU_BACKEND/bf_gpu/bf_exchange.cu
+                                    GPU_BACKEND/bf_gpu/bf_extract.cu
+                                    GPU_BACKEND/bf_gpu/bf_randomized.cu
+                                    GPU_BACKEND/bf_gpu/bf_sweep_exec.cu)
+  set_target_properties(bf_gpu_kernels PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  target_compile_definitions(bf_gpu_kernels PRIVATE H2_HAVE_GPU)
+  if(BPACK_HAVE_NCCL)
+    target_compile_definitions(bf_gpu_kernels PRIVATE BPACK_HAVE_NCCL)
+  endif()
+  target_include_directories(bf_gpu_kernels PRIVATE ${CMAKE_SOURCE_DIR}/GPU_BACKEND)
+  # nvcc does not inherit the compiler wrapper's implicit include path, and
+  # these sources reach mpi.h through gpu_runtime.hpp, so it is located once.
+  # FindMPI reports no include directory when the wrapper has it built in
+  # (Cray), hence the search.
+  find_path(BPACK_MPI_INCLUDE_DIR mpi.h
+            HINTS ${MPI_CXX_INCLUDE_DIRS} ${MPI_C_INCLUDE_DIRS} $ENV{MPICH_DIR} $ENV{MPI_ROOT}
+                  $ENV{I_MPI_ROOT} $ENV{OPENMPI_DIR}
+            PATH_SUFFIXES include)
+  if(BPACK_MPI_INCLUDE_DIR)
+    message(STATUS "Using mpi.h for the butterfly GPU kernels from '${BPACK_MPI_INCLUDE_DIR}'")
+    target_include_directories(bf_gpu_kernels PRIVATE ${BPACK_MPI_INCLUDE_DIR})
+  else()
+    message(WARNING "mpi.h not found for the butterfly GPU kernels; set BPACK_MPI_INCLUDE_DIR")
+  endif()
+  set(H2_GPU_OBJECTS $<TARGET_OBJECTS:h2_gpu_kernels> $<TARGET_OBJECTS:hodlr_gpu_kernels>
+                     $<TARGET_OBJECTS:bf_gpu_kernels>)
+endif()
+
 add_library(butterflypack
   $<TARGET_OBJECTS:dbutterflypack>
   $<TARGET_OBJECTS:zbutterflypack>
   $<TARGET_OBJECTS:sbutterflypack>
   $<TARGET_OBJECTS:cbutterflypack>
-  $<TARGET_OBJECTS:butterflypack_cpp>)
+  $<TARGET_OBJECTS:butterflypack_cpp>
+  ${H2_GPU_OBJECTS})
 
 if (enable_mpi)
   target_link_libraries(butterflypack PUBLIC
@@ -571,11 +702,47 @@ if (enable_parsec)
   target_link_libraries(butterflypack PUBLIC PaRSEC::parsec)
 endif()
 
+if (enable_h2_gpu)
+  target_link_libraries(butterflypack PUBLIC ${H2_GPU_LIB})
+  # Batch-independence test of the GPU kernels (GPU_BACKEND/h2_gpu/
+  # GPU_CA_PLAN.md, M1.1); not built by default: make h2_gpu_batch_determinism
+  add_executable(h2_gpu_batch_determinism EXCLUDE_FROM_ALL
+                 GPU_BACKEND/h2_gpu/tests/batch_determinism.cpp)
+  target_compile_definitions(h2_gpu_batch_determinism PRIVATE H2_HAVE_GPU)
+  target_link_libraries(h2_gpu_batch_determinism butterflypack)
+  # Column-independence test of the device solve's per-box kernels (a column
+  # of a many-column launch against that column alone); not built by default:
+  # make h2_gpu_solve_columns
+  add_executable(h2_gpu_solve_columns EXCLUDE_FROM_ALL
+                 GPU_BACKEND/h2_gpu/tests/solve_columns.cpp)
+  target_compile_definitions(h2_gpu_solve_columns PRIVATE H2_HAVE_GPU)
+  target_link_libraries(h2_gpu_solve_columns butterflypack)
+  # ... and of the device H2 matvec's kernels: make h2_gpu_matvec_columns
+  add_executable(h2_gpu_matvec_columns EXCLUDE_FROM_ALL
+                 GPU_BACKEND/h2_gpu/tests/matvec_columns.cpp)
+  target_compile_definitions(h2_gpu_matvec_columns PRIVATE H2_HAVE_GPU)
+  target_link_libraries(h2_gpu_matvec_columns butterflypack)
+endif()
+# Self-test of the CA halo geometry (h2_parallel/core/halo_geometry.hpp, the
+# ghost and assisting sets by region against their enumeration; GPU_BACKEND/
+# h2_gpu/GPU_CA_PLAN.md, M7b); not built by default: make h2_halo_geometry_test
+add_executable(h2_halo_geometry_test EXCLUDE_FROM_ALL h2_parallel/tests/halo_geometry_test.cpp)
+target_include_directories(h2_halo_geometry_test PRIVATE ${CMAKE_SOURCE_DIR}/h2_parallel/core)
+# Test and timing of the component-owner schedule's graph of the process grid (the local
+# construction against the global one; h2_gpu/GPU_CA_PLAN.md, M5e); not built by default: make h2_owner_graph_test
+add_executable(h2_owner_graph_test EXCLUDE_FROM_ALL h2_parallel/tests/owner_graph_test.cpp)
+target_include_directories(h2_owner_graph_test PRIVATE ${CMAKE_SOURCE_DIR}/h2_parallel/core)
+# Self-test of the regions of any number of ranks (h2_parallel/core/region_partition.hpp, the
+# unstructured Color path; h2_gpu/GPU_CA_PLAN.md); not built by default: make h2_region_partition_test
+add_executable(h2_region_partition_test EXCLUDE_FROM_ALL h2_parallel/tests/region_partition_test.cpp)
+target_include_directories(h2_region_partition_test PRIVATE ${CMAKE_SOURCE_DIR}/h2_parallel/core)
+
 set_target_properties(butterflypack PROPERTIES
   VERSION ${PROJECT_VERSION}
   SOVERSION ${VERSION_MAJOR})
 
 target_include_directories(butterflypack PUBLIC
+  $<BUILD_INTERFACE:${ButterflyPACK_SOURCE_DIR}/GPU_INTERFACE>
   $<BUILD_INTERFACE:${ButterflyPACK_SOURCE_DIR}/CPP_INTERFACE>
   $<BUILD_INTERFACE:${ButterflyPACK_SOURCE_DIR}/SRC_DOUBLE>
   $<BUILD_INTERFACE:${ButterflyPACK_SOURCE_DIR}/SRC_DOUBLECOMPLEX>
@@ -592,6 +759,9 @@ install(TARGETS butterflypack EXPORT MYBPACKTargets
   LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
   ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
   RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+# the interface of the GPU evaluators (doc/gpu_kernels.md)
+install(FILES GPU_INTERFACE/bpack_gpu.h GPU_INTERFACE/bpack_gpu_entry.cuh GPU_INTERFACE/bpack_gpu_kernels.cuh
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
 
 add_subdirectory(EXAMPLE)
 

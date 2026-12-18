@@ -26,6 +26,26 @@ module BPACK_constr
    use Bplus_randomizedop
    use BPACK_Solve_Mul
 
+
+   !> a list of blocks for the GPU construction (HODLR_gpu_baca_blocks)
+   type hodlr_gpu_blkptr
+      type(matrixblock), pointer :: p => null()
+   end type hodlr_gpu_blkptr
+
+   !> what HODLR_gpu_host_entries needs to ask the application for entries
+   !> (the GPU construction of a matrix without a GPU evaluator)
+   type hodlr_gpu_entry_ctx
+      type(Hoption), pointer :: option => null()
+      type(mesh), pointer :: msh => null()
+      type(kernelquant), pointer :: ker => null()
+      type(proctree), pointer :: ptree => null()
+      type(Hstat), pointer :: stats => null()
+   end type hodlr_gpu_entry_ctx
+
+   !> seconds of the merges of a shared block: moving the decomposed side to
+   !> the even layout, the TSQR, the other side's products
+   real(kind=8) :: hodlr_gpu_merge_time(3) = 0
+
 contains
 
 !>**** user-defined subroutine to sample a list of intersections from the bmat of Z
@@ -41,7 +61,14 @@ contains
 
       select TYPE (quant)
       type is (quant_bmat)
-         call BPACK_ExtractElement(quant%bmat, quant%option, quant%msh, quant%stats, quant%ptree, Ninter, allrows, allcols, alldat_loc, rowidx, colidx, pgidx, Npmap, pmaps)
+         if (associated(quant%ptree_caller)) then
+            ! (the source built on a subset of the caller's ranks; bmat etc. associated on those only)
+            call BPACK_ExtractElement_Bridge(quant%bmat, quant%option, quant%msh, quant%stats, quant%ptree, &
+                                             quant%ptree_caller, Ninter, allrows, allcols, alldat_loc, rowidx, colidx, &
+                                             pgidx, Npmap, pmaps)
+         else
+            call BPACK_ExtractElement(quant%bmat, quant%option, quant%msh, quant%stats, quant%ptree, Ninter, allrows, allcols, alldat_loc, rowidx, colidx, pgidx, Npmap, pmaps)
+         endif
       class default
          write (*, *) "unexpected type"
          stop
@@ -1766,17 +1793,22 @@ contains
 
       !write(*,*)stats%Mem_peak,'peak before BPACK_construction_Element'
 
+      call BPACK_gpu_bind(bmat, option, ptree)
+      call HODLR_gpu_set_points(bmat, option, msh)  ! (before msh%xyz goes)
+      call HODLR_gpu_addend_begin(bmat, option, ker)
       if (allocated(msh%xyz)) deallocate (msh%xyz)
       if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) "Matrix construction......"
 
       select case (option%format)
       case (HODLR)
          call HODLR_construction(bmat%ho_bf, option, stats, msh, ker, ptree)
+         if (option%HODLR_use_gpu > 0) call HODLR_gpu_upload_forward(bmat%ho_bf, option, stats, ptree)
       case (HMAT,BLR)
          call Hmat_construction(bmat%h_mat, option, stats, msh, ker, ptree)
       case (HSS)
          call HSS_construction(bmat%hss_bf, option, stats, msh, ker, ptree)
       end select
+      call HODLR_gpu_addend_end(bmat, ker)
 
       if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) "Matrix construction finished"
 
@@ -1975,6 +2007,7 @@ contains
       ! Memory_butterfly_forward=0
       call InitStat(stats)
       tim_tmp = 0
+      ho_bf1%gpu_host_stale = .false.
       !tolerance=0.001
       if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) ''
       ! write (*,*) 'ACA error threshold',tolerance
@@ -1982,6 +2015,13 @@ contains
       if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) ''
 
       if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) "constructing Leaf-blocks......"
+
+      ! (not in the construction time)
+      if (option%HODLR_use_gpu > 0 .and. c_associated(ho_bf1%gpu)) call HODLR_gpu_warm_up(ho_bf1, option, ptree)
+      if (c_bpack_env_check('kernel'//c_null_char) /= 0) then
+         if (HODLR_gpu_construct_ok(ho_bf1, ho_bf1%Maxlevel + 1, option, ptree) .and. &
+             .not. HODLR_gpu_entries_on_host(ho_bf1%gpu)) call HODLR_gpu_check_kernel(ho_bf1, option, msh, ker, ptree)
+      endif
 
       n1 = MPI_Wtime()
       level = 0
@@ -1991,7 +2031,6 @@ contains
       stats%rankmax_of_level = 0
       allocate (stats%rankmax_of_level_global(0:ho_bf1%Maxlevel))
       stats%rankmax_of_level_global = 0
-
       do level_c = 1, ho_bf1%Maxlevel + 1
          ! do level_c = ho_bf1%Maxlevel+1,ho_bf1%Maxlevel+1
          if (level_c /= ho_bf1%Maxlevel + 1) then
@@ -2002,6 +2041,18 @@ contains
             Bidxe = ho_bf1%levels(level_c)%Bidxe
          endif
          n3 = MPI_Wtime()
+         if (HODLR_gpu_construct_ok(ho_bf1, level_c, option, ptree)) then
+            ! the whole level on the GPU (HODLR_use_gpu > 0 with a GPU evaluator of the entries)
+            if (ho_bf1%levels(level_c)%BP(Bidxe)%LL(1)%matrices_block(1)%level /= level) then
+               level = ho_bf1%levels(level_c)%BP(Bidxe)%LL(1)%matrices_block(1)%level
+               if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) 'constructing level', level, '(GPU)'
+            endif
+            if (level_c /= ho_bf1%Maxlevel + 1) then
+               call HODLR_gpu_construct_level_checked(ho_bf1, level_c, option, stats, msh, ker, ptree)
+            else
+               call HODLR_gpu_construct_leaves(ho_bf1, option, stats, msh, ker, ptree)
+            endif
+         else
          do ii = Bidxs, Bidxe
             if (option%sym > 0 .and. level_c /= ho_bf1%Maxlevel + 1 .and. mod(ii, 2) == 1) cycle
             ! do ii =Bidxs,Bidxs
@@ -2075,8 +2126,14 @@ contains
                ! end if
             endif
          end do
+         endif
 
          if (option%sym > 0 .and. level_c /= ho_bf1%Maxlevel + 1) then
+            ! (elem_extract=1: every rank done with the level's rounds before the links, collectives of the parents'
+            ! groups; the symmetric HODLR builds A21 only, so a rank of a parent's group may have no block of the
+            ! level and would otherwise wait in the link for ranks that wait in a round for it.  Done, not just
+            ! between rounds: a rank between rounds may be before LR_HBACA's merges, with more rounds to come)
+            call HODLR_entry_rounds_end(option, msh, ker, ptree, stats, .true.)
             do ii = ho_bf1%levels(level_c)%Bidxs, ho_bf1%levels(level_c)%Bidxe
                if (IOwnPgrp(ptree, ho_bf1%levels(level_c)%BP_inverse(ii)%pgno)) then
                   call HODLR_sym_link_pair(ho_bf1%levels(level_c)%BP(2*ii - 1), &
@@ -2116,6 +2173,7 @@ contains
 
       call MPI_ALLREDUCE(stats%rankmax_of_level(0:ho_bf1%Maxlevel), stats%rankmax_of_level_global(0:ho_bf1%Maxlevel), ho_bf1%Maxlevel + 1, MPI_INTEGER, MPI_MAX, ptree%Comm, ierr)
       if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) 'rankmax_of_level:', stats%rankmax_of_level_global
+      call HODLR_gpu_point_report(ho_bf1, option, ptree)
       if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) ''
       call MPI_ALLREDUCE(stats%Time_Fill, rtemp, 1, MPI_DOUBLE_PRECISION, MPI_MAX, ptree%Comm, ierr)
       if (ptree%MyID == Main_ID .and. option%verbosity >= 0) write (*, *) 'Total construction time:', rtemp, 'Seconds'
@@ -2145,6 +2203,2263 @@ contains
       return
 
    end subroutine HODLR_construction
+
+   !> Whether level_c of the HODLR construction (Maxlevel+1: the dense
+   !> leaves) runs on the GPU: HODLR_use_gpu > 0, the points registered, and
+   !> for the low-rank levels BACA (RecLR_leaf=4) or BACA without overlap
+   !> (RecLR_leaf=5) on whole blocks (LR_BLK_NUM=1, forwardN15flag=0).  The
+   !> entries from the matrix's GPU evaluator, or without one through the host
+   !> from the application's block extraction (elem_extract=1, or the local
+   !> elem_extract=2; elem_extract=0 is refused)
+   logical function HODLR_gpu_construct_ok(ho_bf1, level_c, option, ptree)
+      implicit none
+      type(hobf)::ho_bf1
+      integer level_c
+      type(Hoption)::option
+      type(proctree)::ptree
+      integer(c_int) :: ready
+
+
+      HODLR_gpu_construct_ok = .false.
+      if (option%HODLR_use_gpu <= 0 .or. option%format /= HODLR) return
+      if (.not. c_associated(ho_bf1%gpu)) return
+      call c_bpack_hodlr_gpu_construct_ready(ho_bf1%gpu, ready)
+      if (ready == 0) return
+      if (level_c <= ho_bf1%Maxlevel) then
+         if (option%RecLR_leaf /= BACANOVER .and. option%RecLR_leaf /= BACA) return
+         if (option%LR_BLK_NUM /= 1 .or. option%forwardN15flag /= 0) return
+         if (option%level_check == level_c) return
+         if (ready == 2) call BPACK_require(option%elem_extract == 1 .or. option%elem_extract == 2, &
+            'the GPU HODLR construction without a GPU evaluator takes the entries from the block extraction: '// &
+            'set elem_extract=1 (or 2); elem_extract=0 is not supported')
+      else
+         if (option%use_zfp /= 0) return
+         if (ready == 2) call BPACK_require(option%elem_extract == 1 .or. option%elem_extract == 2, &
+            'the GPU HODLR construction without a GPU evaluator takes the entries from the block extraction: '// &
+            'set elem_extract=1 (or 2); elem_extract=0 is not supported')
+      endif
+      HODLR_gpu_construct_ok = .true.
+   end function HODLR_gpu_construct_ok
+
+   !> Whether the GPU construction of ho_bf1 takes its entries through the
+   !> host (no GPU evaluator; HODLR_gpu_host_entries)
+   logical function HODLR_gpu_entries_on_host(gpu)
+      implicit none
+      type(c_ptr) :: gpu
+      integer(c_int) :: ready
+
+      HODLR_gpu_entries_on_host = .false.
+      if (.not. c_associated(gpu)) return
+      call c_bpack_hodlr_gpu_construct_ready(gpu, ready)
+      HODLR_gpu_entries_on_host = (ready == 2)
+   end function HODLR_gpu_entries_on_host
+
+   !> The end of a phase of the HODLR construction whose entries come from the
+   !> application's collective block extraction (elem_extract=1): every call
+   !> of element_Zmn_blocklist_user is a round over ptree%Comm, so a rank that
+   !> asked for all its entries keeps answering the other ranks' rounds.  done
+   !> = .false.: until no rank has entries to ask for, every rank waiting at
+   !> some such point (as LR_HBACA before its merges): enough before a
+   !> collective of a group all of whose ranks wait at this same point.  done
+   !> = .true.: until every rank is done with its rounds (the level's end of
+   !> HODLR_construction), before any other collective.
+   !> A no-op with the local elem_extract=2
+   subroutine HODLR_entry_rounds_end(option, msh, ker, ptree, stats, done)
+      implicit none
+      type(Hoption)::option
+      type(mesh)::msh
+      type(kernelquant)::ker
+      type(proctree)::ptree
+      type(Hstat)::stats
+      logical done
+      type(intersect)::submats(1)
+      integer passflag, myflag
+
+      if (option%elem_extract /= 1) return
+      myflag = merge(2, 1, done)
+      passflag = 0
+      do while (passflag < myflag)
+         call element_Zmn_blocklist_user(submats, 0, msh, option, ker, myflag, passflag, ptree, stats)
+      enddo
+   end subroutine HODLR_entry_rounds_end
+
+   !> The low-rank blocks of level level_c on the GPU, with BPACK_CHECK=hodlr
+   !> compared with the CPU construction of the same blocks from the same
+   !> random numbers
+   subroutine HODLR_gpu_construct_level_checked(ho_bf1, level_c, option, stats, msh, ker, ptree)
+      implicit none
+      type(hobf)::ho_bf1
+      integer level_c
+      type(Hoption)::option
+      type(Hstat)::stats
+      type(mesh)::msh
+      type(kernelquant)::ker
+      type(proctree)::ptree
+      integer nseed, ierr
+      logical differ
+      integer, allocatable :: seed0(:), seed1(:), seed2(:)
+      real(kind=8) :: flop_gpu
+
+      if (HODLR_gpu_check_level() <= 0) then
+         call HODLR_gpu_construct_level(ho_bf1, level_c, option, stats, msh, ker, ptree)
+         return
+      endif
+      call random_seed(size=nseed)
+      allocate (seed0(nseed), seed1(nseed), seed2(nseed))
+      call random_seed(get=seed0)
+      flop_gpu = stats%Flop_Fill
+      call HODLR_gpu_construct_level(ho_bf1, level_c, option, stats, msh, ker, ptree)
+      flop_gpu = stats%Flop_Fill - flop_gpu
+      call random_seed(get=seed1)
+      call random_seed(put=seed0)
+      call HODLR_gpu_check_construct_level(ho_bf1, level_c, option, msh, ker, ptree, flop_gpu)
+      call random_seed(get=seed2)
+      differ = any(seed1 /= seed2)
+      call MPI_ALLREDUCE(MPI_IN_PLACE, differ, 1, MPI_LOGICAL, MPI_LOR, ptree%Comm, ierr)
+      if (differ .and. ptree%MyID == Main_ID) then
+         write (*, *) 'HODLR GPU check (construction): the GPU and CPU runs drew different random numbers'
+      endif
+      call random_seed(put=seed1)
+      deallocate (seed0, seed1, seed2)
+   end subroutine HODLR_gpu_construct_level_checked
+
+   !> The low-rank blocks of level level_c (1 .. Maxlevel) by BACA without
+   !> overlap (RecLR_leaf=5) or BACA (4) on the GPU
+   !> (hodlr_gpu/hodlr_construct.hpp).  This is the host side of
+   !> LR_BACA_noOverlap / LR_BACA for all blocks of the level at once: the
+   !> blocks iterate in lockstep, each through the steps of the CPU routine
+   !> in the same order, with the random first columns drawn (rperm) in the
+   !> CPU's block order.  The device evaluates the panels and keeps U and
+   !> V^T; the host factors the r x r cores, tests convergence from the Gram
+   !> matrices of the update, and truncates the SVD of the recompression.
+   subroutine HODLR_gpu_construct_level(ho_bf1, level_c, option, stats, msh, ker, ptree)
+      implicit none
+      type(hobf), target::ho_bf1
+      integer level_c
+      type(Hoption)::option
+      type(Hstat)::stats
+      type(mesh)::msh
+      type(kernelquant)::ker
+      type(proctree)::ptree
+      type(matrixblock), pointer::blk
+      type(hodlr_gpu_blkptr), allocatable :: blks(:)
+      integer, allocatable :: bidx(:), rnk(:)
+      integer nb, b, ii, k, npass, nblkit, shared_ii, shared_pg, pgno, Maxgrp, fgno, nu0, nv0
+      real(c_double) :: gout(6)
+      real(kind=8) :: rtemp, thost, tcore, trec, tbook
+
+      ! the blocks of the level (the symmetric HODLR builds A21 only), each
+      ! built by the ranks of its construction group (HODLR_gpu_cgroup); a
+      ! block split into pieces goes its own way (one per rank and level): a
+      ! block of a group of several ranks, and one of a single rank above the
+      ! bottom of the process tree (nproc not a power of 2), whose rank
+      ! compresses and merges all the pieces
+      ! (the host copies of the factors left unfilled: HODLR_gpu_defer_host, on every rank)
+      if (HODLR_gpu_defer_host(option)) ho_bf1%gpu_host_stale = .true.
+      Maxgrp = 2**(ptree%nlevel) - 1
+      nb = 0
+      shared_ii = 0
+      shared_pg = 0
+      do ii = ho_bf1%levels(level_c)%Bidxs*2 - 1, ho_bf1%levels(level_c)%Bidxe*2
+         if (option%sym > 0 .and. mod(ii, 2) == 1) cycle
+         pgno = HODLR_gpu_cgroup(ho_bf1, level_c, ii, option)
+         if (.not. IOwnPgrp(ptree, pgno)) cycle
+         if (ptree%pgrp(pgno)%nproc > 1 .or. pgno*2 <= Maxgrp) then
+            call assert(shared_ii == 0, 'HODLR GPU construction: two shared blocks of a level on one rank')
+            shared_ii = ii
+            shared_pg = pgno
+            cycle
+         endif
+         call assert(IOwnPgrp(ptree, ho_bf1%levels(level_c)%BP(ii)%pgno), &
+                     'HODLR GPU construction: a local block of another rank')
+         nb = nb + 1
+      enddo
+      if (shared_ii > 0) then
+         call assert(nb == 0, 'HODLR GPU construction: shared and local blocks on one level of a rank')
+         call HODLR_gpu_construct_shared(ho_bf1, level_c, shared_ii, shared_pg, option, stats, msh, ker, ptree)
+         return
+      endif
+      ! (a low-rank entry term: the rows of the other ranks of the diagonal blocks' group, owning the blocks'
+      ! columns, on every rank of it, those without a block of the level too)
+      fgno = ho_bf1%levels(level_c)%BP_inverse(ho_bf1%levels(level_c)%Bidxs)%pgno
+      allocate (bidx(max(nb, 1)), blks(max(nb, 1)), rnk(max(nb, 1)))
+      b = 0
+      do ii = ho_bf1%levels(level_c)%Bidxs*2 - 1, ho_bf1%levels(level_c)%Bidxe*2
+         if (option%sym > 0 .and. mod(ii, 2) == 1) cycle
+         pgno = HODLR_gpu_cgroup(ho_bf1, level_c, ii, option)
+         if (.not. IOwnPgrp(ptree, pgno)) cycle
+         if (ptree%pgrp(pgno)%nproc > 1 .or. pgno*2 <= Maxgrp) cycle
+         b = b + 1
+         bidx(b) = ii
+         call assert(ho_bf1%levels(level_c)%BP(ii)%Lplus == 1, 'HODLR GPU construction requires LRlevel=0')
+         blks(b)%p => ho_bf1%levels(level_c)%BP(ii)%LL(1)%matrices_block(1)
+         call assert(blks(b)%p%level_butterfly == 0, 'HODLR GPU construction: a block is not low rank')
+         ! (one group, or one-rank groups: a one-rank group's two children are numbered apart, NumberingPtree,
+         ! when nproc is not a power of 2; they are this rank, and the prefetch has nothing to fetch for them)
+         pgno = ho_bf1%levels(level_c)%BP_inverse((ii + 1)/2)%pgno
+         call BPACK_require(IOwnPgrp(ptree, fgno) .and. IOwnPgrp(ptree, pgno) .and. &
+                            (pgno == fgno .or. (ptree%pgrp(pgno)%nproc == 1 .and. ptree%pgrp(fgno)%nproc == 1)), &
+                            'HODLR GPU construction: the blocks of a rank in diagonal blocks of different groups')
+      enddo
+      call HODLR_gpu_addend_prefetch(ho_bf1%gpu, ker, blks, nb, option, ptree, fgno, nu0, nv0)
+      if (nb == 0) then
+         call HODLR_gpu_addend_release(ho_bf1%gpu, ker, option, nu0, nv0)
+         deallocate (bidx, blks, rnk)
+         return
+      endif
+      call HODLR_gpu_baca_blocks(ho_bf1%gpu, blks, nb, option, stats, msh, ker, ptree, rnk, gout, thost, tcore, trec, &
+                                 npass, nblkit, keep=.true.)
+      call HODLR_gpu_addend_release(ho_bf1%gpu, ker, option, nu0, nv0)
+
+      !>**** the bookkeeping of BF_compress_NlogN and BP_compress_entry
+      tbook = MPI_Wtime()
+      do b = 1, nb
+         blk => blks(b)%p
+         k = rnk(b)
+         call HODLR_gpu_block_bookkeeping(ho_bf1%levels(level_c)%BP(bidx(b)), blk, k, option, stats, msh, ker, ptree)
+      enddo
+      tbook = MPI_Wtime() - tbook
+      if (ptree%MyID == Main_ID .and. option%verbosity >= 1) then
+         write (*, '(A,I3,A,I6,A,4F9.3,A,3F8.3,A,I5,A,I8,A)') ' HODLR GPU construction level', level_c, ':', nb, &
+            ' blocks; panels, append, recompression, host', gout(2), gout(3), gout(4), thost, &
+            ' s (host: cores, recompression, bookkeeping', tcore, trec, tbook, ' s); iterations', npass, &
+            ' (', nblkit, ' block iterations)'
+      endif
+      deallocate (bidx, blks, rnk)
+   end subroutine HODLR_gpu_construct_level
+
+   !> The bookkeeping of BF_compress_NlogN and BP_compress_entry for a block
+   !> of rank k built on the GPU (its factors in place)
+   subroutine HODLR_gpu_block_bookkeeping(bplus, blk, k, option, stats, msh, ker, ptree)
+      implicit none
+      type(blockplus)::bplus
+      type(matrixblock)::blk
+      integer k
+      type(Hoption)::option
+      type(Hstat)::stats
+      type(mesh)::msh
+      type(kernelquant)::ker
+      type(proctree)::ptree
+      real(kind=8) :: rtemp
+
+      blk%rankmax = k
+      blk%rankmin = k
+      blk%ButterflyU%idx = 1
+      blk%ButterflyU%inc = 1
+      blk%ButterflyU%nblk_loc = 1
+      blk%ButterflyV%idx = 1
+      blk%ButterflyV%inc = 1
+      blk%ButterflyV%nblk_loc = 1
+      blk%level_half = BF_Switchlevel(blk%level_butterfly, option%pat_comp)
+      bplus%LL(1)%rankmax = k
+      if (allocated(stats%rankmax_of_level)) stats%rankmax_of_level(blk%level) = max(k, stats%rankmax_of_level(blk%level))
+      call BF_ComputeMemory(blk, rtemp)
+      call BF_get_rank(blk, ptree)
+      stats%Mem_Comp_for = stats%Mem_Comp_for + rtemp
+      if (option%ErrFillFull == 1) call Bplus_CheckError_Full(bplus, option, msh, ker, stats, ptree)
+   end subroutine HODLR_gpu_block_bookkeeping
+
+   !> The low-rank block BP(ii) of level level_c, shared by the ranks of its
+   !> process group, on the GPU: split among them as LR_HBACA_Leaflevel
+   !> does, the pieces of this rank compressed by BACA on the GPU (in the
+   !> CPU's order, so they draw the same random columns), merged up the split
+   !> tree as LR_HMerge does with the truncated SVDs by TSQR on the GPUs, and
+   !> moved into the block's 1D layout.
+   !> The group of ranks that builds block ii of level level_c on the GPU:
+   !> its own group, or with HODLR_gpu_split_mode 1 in the symmetric HODLR (which
+   !> builds A21 only, on half of its node's ranks) its node's group
+   integer function HODLR_gpu_cgroup(ho_bf1, level_c, ii, option)
+      implicit none
+      type(hobf)::ho_bf1
+      integer level_c, ii
+      type(Hoption)::option
+
+      HODLR_gpu_cgroup = ho_bf1%levels(level_c)%BP(ii)%pgno
+      if (option%sym > 0 .and. HODLR_gpu_split_mode() > 0) HODLR_gpu_cgroup = ho_bf1%levels(level_c)%BP_inverse((ii + 1)/2)%pgno
+   end function HODLR_gpu_cgroup
+
+   !> Block ii of level level_c, built by the ranks of group cgno (its own
+   !> group or its node's, HODLR_gpu_cgroup): split into pieces as in
+   !> LR_HBACA_Leaflevel (HODLR_gpu_split), the pieces compressed by BACA on
+   !> the GPUs (with HODLR_gpu_split_mode 1 spread over the group by their
+   !> estimated cost, HODLR_gpu_balanced_pieces), merged up the split tree
+   !> (HODLR_gpu_hmerge), and moved into the block's layout over its group
+   subroutine HODLR_gpu_construct_shared(ho_bf1, level_c, ii, cgno, option, stats, msh, ker, ptree)
+      implicit none
+      type(hobf), target::ho_bf1
+      integer level_c, ii
+      type(Hoption)::option
+      type(Hstat)::stats
+      type(mesh)::msh
+      type(kernelquant)::ker
+      type(proctree)::ptree
+      integer cgno
+      type(matrixblock), pointer::blk
+      integer rank
+      character(len=64) :: label
+
+      blk => ho_bf1%levels(level_c)%BP(ii)%LL(1)%matrices_block(1)
+      call assert(ho_bf1%levels(level_c)%BP(ii)%Lplus == 1, 'HODLR GPU construction requires LRlevel=0')
+      write (label, '(A,I3,A,I5)') ' HODLR GPU construction level', level_c, ': block', ii
+      ! (the rows of a low-rank entry term from the ranks of the diagonal block's group, owning the block's rows
+      ! and columns)
+      call HODLR_gpu_construct_lr(ho_bf1%gpu, blk, cgno, ho_bf1%levels(level_c)%BP_inverse((ii + 1)/2)%pgno, .true., &
+                                  label, option, stats, msh, ker, ptree, rank)
+      if (IOwnPgrp(ptree, blk%pgno)) &
+         call HODLR_gpu_block_bookkeeping(ho_bf1%levels(level_c)%BP(ii), blk, rank, option, stats, msh, ker, ptree)
+   end subroutine HODLR_gpu_construct_shared
+
+   !> The low-rank block blk built by the ranks of group cgno on the GPU (gpu):
+   !> split into pieces as in LR_HBACA_Leaflevel (HODLR_gpu_split), the pieces
+   !> compressed by BACA on the GPUs (with HODLR_gpu_split_mode 1 spread over
+   !> the group by their estimated cost, HODLR_gpu_balanced_pieces), merged up
+   !> the split tree (HODLR_gpu_hmerge), and moved into the block's layout over
+   !> its group; rank its rank.  keep: the factors stay on the device (for
+   !> HODLR_gpu_upload_forward), their host copies filled unless deferred
+   !> (HODLR_gpu_defer_host); else they go to the host (M_loc and N_loc rows)
+   !> and the device copies are freed.  label: the start of the verbose report
+   subroutine HODLR_gpu_construct_lr(gpu, blk, cgno, fgno, keep, label, option, stats, msh, ker, ptree, rank)
+      implicit none
+      type(c_ptr) :: gpu
+      type(matrixblock), target::blk
+      integer cgno, fgno
+      logical keep
+      character(*) :: label
+      type(Hoption)::option
+      type(Hstat)::stats
+      type(mesh)::msh
+      type(kernelquant)::ker
+      type(proctree)::ptree
+      integer rank
+      type(hodlr_gpu_blkptr), allocatable :: leaves(:)
+      integer, allocatable :: up(:, :), vp(:, :), rnk(:), mpo(:, :), npo(:, :), pid(:, :)
+      integer nleaf, npass, nblkit, ierr, bpg, nextra, nbp, nu0, nv0
+      integer(c_int) :: uid, vid, bu, bv, rows_c, cols_c, stale_c
+      real(c_double) :: fmerge
+      logical inblk, defer
+      real(c_double) :: gout(6)
+      real(kind=8) :: thost, tcore, trec, t0, t1, tb, tmg, tp(2)
+
+      t0 = MPI_Wtime()
+      hodlr_gpu_merge_time = 0
+      hodlr_gpu_tsqr_time = 0
+      bpg = blk%pgno
+      inblk = IOwnPgrp(ptree, bpg)
+      nextra = -1
+      ! (the option HODLR_gpu_pieces, rounded down to a power of 2: that many more cuts)
+      if (HODLR_gpu_split_mode() > 0 .and. option%HODLR_gpu_pieces > 1) &
+         nextra = floor(log(dble(option%HODLR_gpu_pieces))/log(2d0) + 1d-9)
+      allocate (leaves(256))
+      nleaf = 0
+      call HODLR_gpu_split(blk, cgno, 0, nextra, ptree, leaves, nleaf)
+      blk%pgno = bpg
+      allocate (rnk(max(1, nleaf)), pid(3, max(1, nleaf)))
+      pid = 0
+      if (nextra >= 0 .and. ptree%pgrp(cgno)%nproc > 1) then
+         call HODLR_gpu_balanced_pieces(gpu, blk, cgno, fgno, nextra, leaves, nleaf, option, stats, msh, ker, &
+                                        ptree, gout, pid)
+      else
+         call HODLR_gpu_addend_prefetch(gpu, ker, leaves, nleaf, option, ptree, fgno, nu0, nv0)
+         call HODLR_gpu_baca_blocks(gpu, leaves, nleaf, option, stats, msh, ker, ptree, rnk, gout, thost, tcore, &
+                                    trec, npass, nblkit, dids=pid)
+         call HODLR_gpu_addend_release(gpu, ker, option, nu0, nv0)
+         ! (the entries through the host: every rank's rounds done before the merges)
+         if (HODLR_gpu_entries_on_host(gpu)) &
+            call HODLR_entry_rounds_end(option, msh, ker, ptree, stats, .false.)
+      endif
+      tb = MPI_Wtime()
+      tp(1) = tb - t0
+      tp(2) = -(tb - t0)
+      call MPI_ALLREDUCE(MPI_IN_PLACE, tp, 2, MPI_DOUBLE_PRECISION, MPI_MAX, ptree%pgrp(cgno)%Comm, ierr)
+      tb = MPI_Wtime()
+      call HODLR_gpu_hmerge(gpu, blk, cgno, 0, option, ptree, leaves, nleaf, pid, uid, vid, up, vp, rank)
+      tmg = MPI_Wtime()
+      ! into the block's layout (M_p, N_p over its group, known on the ranks of cgno)
+      nbp = ptree%pgrp(bpg)%nproc
+      allocate (mpo(nbp, 2), npo(nbp, 2))
+      mpo = 0
+      npo = 0
+      if (ptree%MyID == ptree%pgrp(bpg)%head) then
+         mpo = blk%M_p
+         npo = blk%N_p
+      endif
+      if (cgno /= bpg) then
+         call MPI_ALLREDUCE(MPI_IN_PLACE, mpo, 2*nbp, MPI_INTEGER, MPI_MAX, ptree%pgrp(cgno)%Comm, ierr)
+         call MPI_ALLREDUCE(MPI_IN_PLACE, npo, 2*nbp, MPI_INTEGER, MPI_MAX, ptree%pgrp(cgno)%Comm, ierr)
+      else
+         mpo = blk%M_p
+         npo = blk%N_p
+      endif
+      ! (on the device, then this rank's rows to the host, unless the host copies are deferred)
+      defer = keep .and. HODLR_gpu_defer_host(option)
+      stale_c = 0
+      if (defer) stale_c = 1
+      bu = 0
+      bv = 0
+      if (inblk) then
+         allocate (blk%ButterflyU%blocks(1), blk%ButterflyV%blocks(1))
+         if (keep) then
+            allocate (blk%ButterflyU%blocks(1)%matrix(max(1, blk%M_loc), rank), &
+                      blk%ButterflyV%blocks(1)%matrix(max(1, blk%N_loc), rank))
+         else
+            allocate (blk%ButterflyU%blocks(1)%matrix(blk%M_loc, rank), blk%ButterflyV%blocks(1)%matrix(blk%N_loc, rank))
+         endif
+         if (.not. defer .or. blk%M_loc == 0) blk%ButterflyU%blocks(1)%matrix = 0
+         if (.not. defer .or. blk%N_loc == 0) blk%ButterflyV%blocks(1)%matrix = 0
+         rows_c = blk%M_loc
+         cols_c = rank
+         call c_bpack_gpu_dm_alloc(gpu, rows_c, cols_c, c_null_ptr, bu)
+         rows_c = blk%N_loc
+         call c_bpack_gpu_dm_alloc(gpu, rows_c, cols_c, c_null_ptr, bv)
+      endif
+      call HODLR_gpu_dm_redist(gpu, uid, up, cgno, bu, 0, mpo, bpg, rank, ptree)
+      call HODLR_gpu_dm_redist(gpu, vid, vp, cgno, bv, 0, npo, bpg, rank, ptree)
+      call c_bpack_gpu_dm_free(gpu, uid)
+      call c_bpack_gpu_dm_free(gpu, vid)
+      if (inblk) then
+         if (.not. defer) then
+            if (blk%M_loc > 0) call c_bpack_gpu_dm_download(gpu, bu, c_loc(blk%ButterflyU%blocks(1)%matrix(1, 1)))
+            if (blk%N_loc > 0) call c_bpack_gpu_dm_download(gpu, bv, c_loc(blk%ButterflyV%blocks(1)%matrix(1, 1)))
+         endif
+         ! (U and V stay on the device for HODLR_gpu_upload_forward, which moves V to its column child's layout)
+         if (keep .and. blk%M_loc > 0) then
+            call c_bpack_gpu_dm_keep(gpu, bu, c_loc(blk%ButterflyU%blocks(1)%matrix(1, 1)), stale_c)
+         else
+            call c_bpack_gpu_dm_free(gpu, bu)
+         endif
+         if (keep .and. blk%N_loc > 0) then
+            call c_bpack_gpu_dm_keep(gpu, bv, c_loc(blk%ButterflyV%blocks(1)%matrix(1, 1)), stale_c)
+         else
+            call c_bpack_gpu_dm_free(gpu, bv)
+         endif
+      endif
+      deallocate (up, vp, leaves, rnk, pid, mpo, npo)
+      ! (the flops of the merges: TSQR and the products of the other side)
+      call c_bpack_gpu_dm_flops(gpu, fmerge)
+      stats%Flop_Fill = stats%Flop_Fill + fmerge
+      t1 = MPI_Wtime()
+      if (ptree%MyID == ptree%pgrp(cgno)%head .and. option%verbosity >= 1) then
+         write (*, '(A,A,I3,A,I6,A,F9.3,A,2F8.3,A,F8.3,A,F8.3,A)') trim(label), ' over', ptree%pgrp(cgno)%nproc, &
+            ' ranks, rank', rank, ',', t1 - t0, ' s (pieces min, max', -tp(2), tp(1), ', merges', tmg - tb, ', layout', &
+            t1 - tmg, ')'
+         write (*, '(A,3F8.3,A,5F8.3)') '    merges: redistribute, TSQR, other side', hodlr_gpu_merge_time, &
+            '; TSQR: local QR, up, root SVD, down, apply', hodlr_gpu_tsqr_time
+      endif
+   end subroutine HODLR_gpu_construct_lr
+
+   !> The rows of the low-rank entry term of ker (c_bpack_set_entry_addend) that the blocks blks(1:nb) need, U's
+   !> for their rows and V's for their columns, from the ranks of group fgno owning them, to the device for their
+   !> GPU construction; nu0, nv0 the slots in use before (HODLR_gpu_addend_release).  Collective over group fgno
+   !> (nothing with one rank: the rows are its own), before the entry rounds of the blocks (elem_extract=1): its
+   !> ranks at this point of the level's construction, the group of their diagonal block
+   subroutine HODLR_gpu_addend_prefetch(gpu, ker, blks, nb, option, ptree, fgno, nu0, nv0)
+      implicit none
+      type(c_ptr) :: gpu
+      type(kernelquant)::ker
+      type(hodlr_gpu_blkptr) :: blks(:)
+      integer nb, fgno, nu0, nv0
+      type(Hoption)::option
+      type(proctree)::ptree
+      integer, allocatable :: rows(:), cols(:)
+      integer b, i, nr, nc
+
+      if (.not. allocated(ker%addend)) return
+      if (.not. ker%addend%on_device) return
+      nu0 = ker%addend%nu
+      nv0 = ker%addend%nv
+      if (ptree%pgrp(fgno)%nproc == 1) return
+      nr = 0
+      nc = 0
+      do b = 1, nb
+         nr = nr + blks(b)%p%M
+         nc = nc + blks(b)%p%N
+      enddo
+      allocate (rows(max(nr, 1)), cols(max(nc, 1)))
+      nr = 0
+      nc = 0
+      do b = 1, nb
+         do i = 1, blks(b)%p%M
+            rows(nr + i) = blks(b)%p%headm + i - 1
+         enddo
+         nr = nr + blks(b)%p%M
+         do i = 1, blks(b)%p%N
+            cols(nc + i) = blks(b)%p%headn + i - 1
+         enddo
+         nc = nc + blks(b)%p%N
+      enddo
+      call BPACK_addend_fetch(ker%addend, 1, rows, nr, ptree, fgno)
+      call BPACK_addend_fetch(ker%addend, 2, cols, nc, ptree, fgno)
+      if (ker%addend%nu > nu0 .or. ker%addend%nv > nv0) call HODLR_gpu_addend_sync(gpu, ker%addend, option)
+      deallocate (rows, cols)
+   end subroutine HODLR_gpu_addend_prefetch
+
+   !> The rows HODLR_gpu_addend_prefetch fetched dropped, here and on the device
+   subroutine HODLR_gpu_addend_release(gpu, ker, option, nu0, nv0)
+      implicit none
+      type(c_ptr) :: gpu
+      type(kernelquant)::ker
+      type(Hoption)::option
+      integer nu0, nv0
+
+      if (.not. allocated(ker%addend)) return
+      if (.not. ker%addend%on_device) return
+      if (ker%addend%nu == nu0 .and. ker%addend%nv == nv0) return
+      call BPACK_addend_truncate(ker%addend, nu0, nv0)
+      call HODLR_gpu_addend_sync(gpu, ker%addend, option)
+   end subroutine HODLR_gpu_addend_release
+
+   !> Whether the low-rank block blocks (level_butterfly 0) of
+   !> C_BF_Construct_Element_Compute is built on the GPU (BF_gpu_construct):
+   !> its options ask for the GPU HODLR (HODLR_use_gpu > 0, as copied from the
+   !> HODLR whose rows or columns it couples), this library has the GPU
+   !> backend, and the construction is one the GPU HODLR does (BACA,
+   !> LR_BLK_NUM=1, forwardN15flag=0, the entries through the application's
+   !> block extraction: elem_extract 1 or 2); else BF_compress_NlogN
+   logical function BF_gpu_construct_ok(blocks, option)
+      implicit none
+      type(matrixblock)::blocks
+      type(Hoption)::option
+
+      BF_gpu_construct_ok = .false.
+      if (option%HODLR_use_gpu <= 0 .or. blocks%level_butterfly /= 0) return
+      if (.not. BPACK_gpu_available()) return
+      if (option%RecLR_leaf /= BACANOVER .and. option%RecLR_leaf /= BACA) return
+      if (option%LR_BLK_NUM /= 1 .or. option%forwardN15flag /= 0) return
+      if (option%elem_extract /= 1 .and. option%elem_extract /= 2) return
+      BF_gpu_construct_ok = .true.
+   end function BF_gpu_construct_ok
+
+   !> The low-rank block blocks (BF_gpu_construct_ok) by BACA on the GPU, as
+   !> the GPU HODLR builds its low-rank blocks: with a GPU state of its own
+   !> whose entries come through the application's block extraction (no GPU
+   !> evaluator), a block of one rank by HODLR_gpu_baca_blocks, one shared by
+   !> several ranks split, compressed and merged by HODLR_gpu_construct_lr.
+   !> The factors end on the host and the GPU state is freed; then the
+   !> bookkeeping of the low-rank branch of BF_compress_NlogN.  With
+   !> BPACK_CHECK=hodlr the block is rebuilt by BF_compress_NlogN from the same
+   !> random numbers and the difference printed
+   subroutine BF_gpu_construct(blocks, option, stats, msh, ker, ptree)
+      implicit none
+      type(matrixblock), target::blocks
+      type(Hoption)::option
+      type(Hstat)::stats
+      type(mesh)::msh
+      type(kernelquant)::ker
+      type(proctree)::ptree
+      type(c_ptr) :: gpu
+      type(hodlr_gpu_blkptr) :: blks(1)
+      integer rnk(1), rank, npass, nblkit, i, Maxgrp
+      integer(c_int) :: nproc, share, ready, dim
+      integer(c_int64_t) :: n
+      integer(c_int64_t), allocatable :: ids(:)
+      real(c_double), allocatable :: xyz(:, :)
+      real(c_double) :: gout(6)
+      real(kind=8) :: thost, tcore, trec
+      integer nseed
+      integer, allocatable :: seed0(:), seed1(:)
+
+      if (HODLR_gpu_check_level() > 0) then
+         call random_seed(size=nseed)
+         allocate (seed0(nseed), seed1(nseed))
+         call random_seed(get=seed0)
+      endif
+      ! (ranks sharing a GPU split its memory, collective; the exchange arena reserved once)
+      nproc = ptree%nproc
+      call c_bpack_gpu_share_device(ptree%Comm, share)
+      call c_bpack_gpu_init_exchange(nproc, share)
+      gpu = c_null_ptr
+      call c_bpack_gpu_create(gpu)
+      ! the points of the block's mesh (the rows, then the columns), without coordinates; their ids
+      ! would reach only a GPU evaluator, so the positions in the row and column meshes do
+      n = msh%Nunk
+      dim = 0
+      allocate (xyz(1, max(1, msh%Nunk)), ids(max(1, msh%Nunk)))
+      xyz = 0
+      do i = 1, msh%Nunk
+         ids(i) = abs(msh%new2old(i)) - 1
+      enddo
+      call c_bpack_hodlr_gpu_set_points(gpu, n, dim, xyz, ids)
+      deallocate (xyz, ids)
+      call c_bpack_hodlr_gpu_construct_ready(gpu, ready)
+      call assert(ready == 2, 'BF GPU construction: the GPU state does not take its entries from the host')
+
+      Maxgrp = 2**(ptree%nlevel) - 1
+      if (ptree%pgrp(blocks%pgno)%nproc > 1 .or. blocks%pgno*2 <= Maxgrp) then
+         call HODLR_gpu_construct_lr(gpu, blocks, blocks%pgno, blocks%pgno, .false., ' BF GPU construction:', option, &
+                                     stats, msh, ker, &
+                                     ptree, rank)
+      else
+         blks(1)%p => blocks
+         call HODLR_gpu_baca_blocks(gpu, blks, 1, option, stats, msh, ker, ptree, rnk, gout, thost, tcore, trec, npass, &
+                                    nblkit)
+         rank = rnk(1)
+      endif
+      call c_bpack_gpu_delete(gpu)
+
+      blocks%rankmax = rank
+      blocks%rankmin = rank
+      blocks%ButterflyU%idx = 1
+      blocks%ButterflyU%inc = 1
+      blocks%ButterflyU%nblk_loc = 1
+      blocks%ButterflyV%idx = 1
+      blocks%ButterflyV%inc = 1
+      blocks%ButterflyV%nblk_loc = 1
+      blocks%level_half = BF_Switchlevel(blocks%level_butterfly, option%pat_comp)
+      call BF_get_rank(blocks, ptree)
+      if (HODLR_gpu_check_level() > 0) then
+         call random_seed(get=seed1)
+         call random_seed(put=seed0)
+         call BF_gpu_check_construct(blocks, option, msh, ker, ptree)
+         call random_seed(put=seed1)
+         deallocate (seed0, seed1)
+      endif
+   end subroutine BF_gpu_construct
+
+   !> BPACK_CHECK=hodlr: the low-rank block blocks, just built on the GPU, built
+   !> again by BF_compress_NlogN (the caller restores the random numbers the
+   !> GPU construction started from), the relative difference of U V^T and the
+   !> ranks printed; the GPU factors kept
+   subroutine BF_gpu_check_construct(blocks, option, msh, ker, ptree)
+      implicit none
+      type(matrixblock)::blocks
+      type(Hoption)::option
+      type(mesh)::msh
+      type(kernelquant)::ker
+      type(proctree)::ptree
+      type(Hstat)::stats_chk
+      DT, pointer :: ug(:, :), vg(:, :)
+      integer kg, kc, nboundall, ninadmissible, groupm_start
+      integer:: boundary_map(1, 1)
+      real(kind=8) :: err, memory
+
+      ug => blocks%ButterflyU%blocks(1)%matrix
+      vg => blocks%ButterflyV%blocks(1)%matrix
+      kg = blocks%rankmax
+      nullify (blocks%ButterflyU%blocks(1)%matrix, blocks%ButterflyV%blocks(1)%matrix)
+      deallocate (blocks%ButterflyU%blocks, blocks%ButterflyV%blocks)
+      call InitStat(stats_chk)
+      nboundall = 0
+      ninadmissible = 0
+      groupm_start = 0
+      call BF_compress_NlogN(blocks, boundary_map, nboundall, ninadmissible, groupm_start, option, memory, stats_chk, msh, &
+                             ker, ptree, 0)
+      kc = blocks%rankmax
+      err = HODLR_gpu_lr_diff_dist(ug, vg, blocks%ButterflyU%blocks(1)%matrix, blocks%ButterflyV%blocks(1)%matrix, &
+                                   blocks, kg, kc, ptree)
+      if (ptree%MyID == ptree%pgrp(blocks%pgno)%head) then
+         write (*, '(A,I8,A,I8,A,I4,A,Es11.3,A,I6,A,I6)') ' BF GPU check (construction):', blocks%M, ' x', blocks%N, &
+            ' over', ptree%pgrp(blocks%pgno)%nproc, ' ranks, relative difference of U V^T to the CPU', err, &
+            '; ranks GPU', kg, ' CPU', kc
+      endif
+      deallocate (blocks%ButterflyU%blocks(1)%matrix, blocks%ButterflyV%blocks(1)%matrix)
+      blocks%ButterflyU%blocks(1)%matrix => ug
+      blocks%ButterflyV%blocks(1)%matrix => vg
+      blocks%rankmax = kg
+      blocks%rankmin = kg
+   end subroutine BF_gpu_check_construct
+
+   !> The factors of the low-rank block blocks (M_loc x rank, N_loc x rank) allocated, with the bookkeeping of a
+   !> low-rank block
+   subroutine BF_lr_factors_alloc(blocks, rank, option)
+      implicit none
+      type(matrixblock)::blocks
+      integer rank
+      type(Hoption)::option
+
+      blocks%level_half = BF_Switchlevel(blocks%level_butterfly, option%pat_comp)
+      if (.not. allocated(blocks%ButterflyU%blocks)) allocate (blocks%ButterflyU%blocks(1))
+      if (.not. allocated(blocks%ButterflyV%blocks)) allocate (blocks%ButterflyV%blocks(1))
+      blocks%ButterflyU%idx = 1
+      blocks%ButterflyU%inc = 1
+      blocks%ButterflyU%nblk_loc = 1
+      blocks%ButterflyV%idx = 1
+      blocks%ButterflyV%inc = 1
+      blocks%ButterflyV%nblk_loc = 1
+      if (associated(blocks%ButterflyU%blocks(1)%matrix)) deallocate (blocks%ButterflyU%blocks(1)%matrix)
+      allocate (blocks%ButterflyU%blocks(1)%matrix(blocks%M_loc, rank))
+      if (associated(blocks%ButterflyV%blocks(1)%matrix)) deallocate (blocks%ButterflyV%blocks(1)%matrix)
+      allocate (blocks%ButterflyV%blocks(1)%matrix(blocks%N_loc, rank))
+      blocks%rankmax = rank
+      blocks%rankmin = rank
+   end subroutine BF_lr_factors_alloc
+
+   !> The Schur update S = -U21*C*V12^T of c_bf_schur_deterministic (C = V21^T*inv(F11)*U12, r21 x r12, the same on
+   !> every rank of the group of blocks) recompressed on the GPUs of the group, with the device matrices of the GPU
+   !> state gpu (F11's): S = U0*V0^T through the smaller rank r0 (U0 = -U21*C and V0 = V12, or U0 = -U21 and
+   !> V0 = V12*C^T), the TSQR of U0 to round-off (U0 = XU*SWU), Y = V0*SWU^T, whose singular values are those of S,
+   !> its TSQR truncated at option%tol_rand (Y = YN*SWY), and S = (XU*SWY^T)*YN^T into the factors of blocks (S),
+   !> rank its rank.  As the CPU's PComputeRange of U0 and V0 and SVD of the core, without the pivoted QRs.
+   !> Collective over the group of blocks
+   subroutine BF_gpu_schur_recompress(gpu, blocks21, blocks12, cmat, blocks, option, ptree, rank, flops)
+      implicit none
+      type(c_ptr) :: gpu
+      type(matrixblock) :: blocks21, blocks12, blocks
+      DT :: cmat(:, :)
+      type(Hoption) :: option
+      type(proctree) :: ptree
+      integer rank
+      real(kind=8) :: flops
+      DT, allocatable, target :: b(:, :), sw(:, :), sw2(:, :), hu(:, :)
+      integer(c_int) :: u21id, v12id, u0id, v0id, xuid, yid, ynid, unid, rows_c, cols_c, m_c, k_c, n_c, zero_c, p_c, rn_c
+      integer :: M_loc, N_loc, r12, r21, r0, comm
+      real(c_double) :: tol_c, uf_c, tsec(5), fl
+      type(c_ptr) :: host
+
+      M_loc = blocks%M_loc
+      N_loc = blocks%N_loc
+      r12 = size(blocks12%ButterflyU%blocks(1)%matrix, 2)
+      r21 = size(blocks21%ButterflyU%blocks(1)%matrix, 2)
+      r0 = min(r12, r21)
+      comm = ptree%pgrp(blocks%pgno)%Comm
+      zero_c = 0
+      ! U0 and V0 on the device
+      if (r12 <= r21) then
+         host = c_null_ptr
+         if (M_loc > 0) host = c_loc(blocks21%ButterflyU%blocks(1)%matrix(1, 1))
+         rows_c = M_loc
+         cols_c = r21
+         call c_bpack_gpu_dm_alloc(gpu, rows_c, cols_c, host, u21id)
+         allocate (b(r12, r21))
+         b = -transpose(cmat)
+         cols_c = r12
+         call c_bpack_gpu_dm_alloc(gpu, rows_c, cols_c, c_null_ptr, u0id)
+         m_c = M_loc
+         k_c = r21
+         n_c = r12
+         call c_bpack_gpu_dm_gemm_nt(gpu, u21id, m_c, k_c, c_loc(b(1, 1)), n_c, u0id, zero_c)
+         call c_bpack_gpu_dm_free(gpu, u21id)
+         host = c_null_ptr
+         if (N_loc > 0) host = c_loc(blocks12%ButterflyV%blocks(1)%matrix(1, 1))
+         rows_c = N_loc
+         cols_c = r12
+         call c_bpack_gpu_dm_alloc(gpu, rows_c, cols_c, host, v0id)
+      else
+         allocate (hu(max(M_loc, 1), r21))
+         if (M_loc > 0) hu(1:M_loc, :) = -blocks21%ButterflyU%blocks(1)%matrix(1:M_loc, 1:r21)
+         rows_c = M_loc
+         cols_c = r21
+         call c_bpack_gpu_dm_alloc(gpu, rows_c, cols_c, c_loc(hu(1, 1)), u0id)
+         deallocate (hu)
+         host = c_null_ptr
+         if (N_loc > 0) host = c_loc(blocks12%ButterflyV%blocks(1)%matrix(1, 1))
+         rows_c = N_loc
+         cols_c = r12
+         call c_bpack_gpu_dm_alloc(gpu, rows_c, cols_c, host, v12id)
+         allocate (b(r21, r12))
+         b = cmat
+         cols_c = r21
+         call c_bpack_gpu_dm_alloc(gpu, rows_c, cols_c, c_null_ptr, v0id)
+         m_c = N_loc
+         k_c = r12
+         n_c = r21
+         call c_bpack_gpu_dm_gemm_nt(gpu, v12id, m_c, k_c, c_loc(b(1, 1)), n_c, v0id, zero_c)
+         call c_bpack_gpu_dm_free(gpu, v12id)
+      endif
+      deallocate (b)
+      ! U0 = XU*SWU (XU: M_loc x p, SWU: p x r0)
+      tol_c = BPACK_SafeEps
+      uf_c = BPACK_SafeUnderflow
+      tsec = 0
+      call c_bpack_gpu_dm_tsqr(gpu, comm, u0id, tol_c, uf_c, p_c, tsec, xuid)
+      call c_bpack_gpu_dm_free(gpu, u0id)
+      allocate (sw(p_c, r0))
+      call c_bpack_gpu_dm_fetch_sw(gpu, c_loc(sw(1, 1)))
+      ! Y = V0*SWU^T (N_loc x p)
+      rows_c = N_loc
+      cols_c = p_c
+      call c_bpack_gpu_dm_alloc(gpu, rows_c, cols_c, c_null_ptr, yid)
+      m_c = N_loc
+      k_c = r0
+      n_c = p_c
+      call c_bpack_gpu_dm_gemm_nt(gpu, v0id, m_c, k_c, c_loc(sw(1, 1)), n_c, yid, zero_c)
+      call c_bpack_gpu_dm_free(gpu, v0id)
+      ! Y = YN*SWY truncated (YN: N_loc x rank, SWY: rank x p)
+      tol_c = option%tol_rand
+      call c_bpack_gpu_dm_tsqr(gpu, comm, yid, tol_c, uf_c, rn_c, tsec, ynid)
+      call c_bpack_gpu_dm_free(gpu, yid)
+      rank = rn_c
+      allocate (sw2(rank, p_c))
+      call c_bpack_gpu_dm_fetch_sw(gpu, c_loc(sw2(1, 1)))
+      ! U = XU*SWY^T (M_loc x rank)
+      rows_c = M_loc
+      cols_c = rank
+      call c_bpack_gpu_dm_alloc(gpu, rows_c, cols_c, c_null_ptr, unid)
+      m_c = M_loc
+      k_c = p_c
+      n_c = rank
+      call c_bpack_gpu_dm_gemm_nt(gpu, xuid, m_c, k_c, c_loc(sw2(1, 1)), n_c, unid, zero_c)
+      call c_bpack_gpu_dm_free(gpu, xuid)
+      ! the factors of S to the host
+      call BF_lr_factors_alloc(blocks, rank, option)
+      if (M_loc > 0) call c_bpack_gpu_dm_download(gpu, unid, c_loc(blocks%ButterflyU%blocks(1)%matrix(1, 1)))
+      if (N_loc > 0) call c_bpack_gpu_dm_download(gpu, ynid, c_loc(blocks%ButterflyV%blocks(1)%matrix(1, 1)))
+      call c_bpack_gpu_dm_free(gpu, unid)
+      call c_bpack_gpu_dm_free(gpu, ynid)
+      deallocate (sw, sw2)
+      call c_bpack_gpu_dm_flops(gpu, fl)
+      flops = fl
+   end subroutine BF_gpu_schur_recompress
+
+   !> The split of a block among the ranks of group pgno as in
+   !> LR_HBACA_Leaflevel (LR_BLK_NUM=1), alternating row and column cuts in
+   !> proportion to the ranks of the two child groups: the sons of the nodes
+   !> of this rank, and its pieces in depth-first order.  nextra < 0: the
+   !> CPU's pieces (at even cridx on single ranks); nextra >= 0: each rank's
+   !> part cut nextra more times (HODLR_gpu_split_leaf)
+   recursive subroutine HODLR_gpu_split(node, pgno, cridx, nextra, ptree, leaves, nleaf)
+      implicit none
+      type(matrixblock), target::node
+      integer pgno, cridx, nextra, nleaf
+      type(proctree)::ptree
+      type(hodlr_gpu_blkptr) :: leaves(:)
+      integer pgno1, pgno2, cut, next
+      logical col
+
+      node%pgno = pgno
+      if (HODLR_gpu_split_leaf(node%M, node%N, pgno, cridx, nextra, ptree)) then
+         nleaf = nleaf + 1
+         call assert(nleaf <= size(leaves), 'HODLR_gpu_split: too many pieces on one rank')
+         leaves(nleaf)%p => node
+         return
+      endif
+      call HODLR_gpu_split_cut(node%M, node%N, pgno, cridx, nextra, ptree, pgno1, pgno2, col, cut, next)
+      allocate (node%sons(2, 1))
+      node%sons(1, 1)%headm = node%headm
+      node%sons(1, 1)%headn = node%headn
+      node%sons(2, 1)%headm = node%headm
+      node%sons(2, 1)%headn = node%headn
+      if (col) then  ! split along the column dimension
+         node%sons(1, 1)%M = node%M
+         node%sons(1, 1)%N = cut
+         node%sons(2, 1)%M = node%M
+         node%sons(2, 1)%headn = node%headn + cut
+         node%sons(2, 1)%N = node%N - cut
+      else  ! split along the row dimension
+         node%sons(1, 1)%N = node%N
+         node%sons(1, 1)%M = cut
+         node%sons(2, 1)%N = node%N
+         node%sons(2, 1)%headm = node%headm + cut
+         node%sons(2, 1)%M = node%M - cut
+      endif
+      if (IOwnPgrp(ptree, pgno1)) call HODLR_gpu_split(node%sons(1, 1), pgno1, cridx + 1, next, ptree, leaves, nleaf)
+      if (IOwnPgrp(ptree, pgno2)) call HODLR_gpu_split(node%sons(2, 1), pgno2, cridx + 1, next, ptree, leaves, nleaf)
+   end subroutine HODLR_gpu_split
+
+   !> Whether a node (m x n, group pgno, depth cridx) of HODLR_gpu_split is a
+   !> piece: on a single rank at the bottom of the process tree, at even
+   !> cridx, and (nextra >= 0) after nextra more cuts
+   logical function HODLR_gpu_split_leaf(m, n, pgno, cridx, nextra, ptree)
+      implicit none
+      integer m, n, pgno, cridx, nextra
+      type(proctree)::ptree
+      integer Maxgrp
+
+      ! (a piece at even cridx: BACA leaves the singular values in U, and the
+      ! merges alternate from a column merge, which decomposes [U1 U2],
+      ! above it; a row merge above a piece would truncate its orthonormal V)
+      Maxgrp = 2**(ptree%nlevel) - 1
+      if (pgno*2 <= Maxgrp .or. mod(cridx, 2) /= 0) then
+         HODLR_gpu_split_leaf = .false.
+      elseif (nextra <= 0) then
+         HODLR_gpu_split_leaf = .true.
+      else
+         HODLR_gpu_split_leaf = m < 2048 .or. n < 2048  ! (small pieces: not worth balancing)
+      endif
+   end function HODLR_gpu_split_leaf
+
+   !> The cut of a node (m x n, group pgno, depth cridx) of HODLR_gpu_split:
+   !> the groups of its sons, along the columns (col) or the rows, the size
+   !> of son 1 there, and the sons' nextra
+   subroutine HODLR_gpu_split_cut(m, n, pgno, cridx, nextra, ptree, pgno1, pgno2, col, cut, next)
+      implicit none
+      integer m, n, pgno, cridx, nextra, pgno1, pgno2, cut, next
+      type(proctree)::ptree
+      logical col
+      integer Maxgrp, nsproc1, nsproc2
+
+      Maxgrp = 2**(ptree%nlevel) - 1
+      next = nextra
+      if (pgno*2 > Maxgrp) then
+         pgno1 = pgno
+         pgno2 = pgno
+         if (nextra > 0) next = nextra - 1
+      else
+         pgno1 = pgno*2
+         pgno2 = pgno*2 + 1
+      endif
+      nsproc1 = ptree%pgrp(pgno1)%nproc
+      nsproc2 = ptree%pgrp(pgno2)%nproc
+      col = mod(cridx + 1, 2) == 0
+      if (col) then
+         cut = INT(n*dble(nsproc1)/(dble(nsproc1 + nsproc2)))
+         call assert(cut > 0 .and. cut < n, 'column of blocks%sons(1,1) or blocks%sons(2,1) cannot be empty')
+      else
+         cut = INT(m*dble(nsproc1)/(dble(nsproc1 + nsproc2)))
+         call assert(cut > 0 .and. cut < m, 'row of blocks%sons(1,1) or blocks%sons(2,1) cannot be empty')
+      endif
+   end subroutine HODLR_gpu_split_cut
+
+   !> All pieces of HODLR_gpu_split (on every rank, in the same order): pl(:,
+   !> k) = the first row, rows, first column, columns and owner (MyID) of piece k
+   recursive subroutine HODLR_gpu_piece_list(headm, m, headn, n, pgno, cridx, nextra, ptree, pl, np)
+      implicit none
+      integer headm, m, headn, n, pgno, cridx, nextra, np
+      type(proctree)::ptree
+      integer pl(:, :)
+      integer pgno1, pgno2, cut, next
+      logical col
+
+      if (HODLR_gpu_split_leaf(m, n, pgno, cridx, nextra, ptree)) then
+         np = np + 1
+         call assert(np <= size(pl, 2), 'HODLR_gpu_piece_list: too many pieces')
+         pl(:, np) = (/headm, m, headn, n, ptree%pgrp(pgno)%head/)
+         return
+      endif
+      call HODLR_gpu_split_cut(m, n, pgno, cridx, nextra, ptree, pgno1, pgno2, col, cut, next)
+      if (col) then
+         call HODLR_gpu_piece_list(headm, m, headn, cut, pgno1, cridx + 1, next, ptree, pl, np)
+         call HODLR_gpu_piece_list(headm, m, headn + cut, n - cut, pgno2, cridx + 1, next, ptree, pl, np)
+      else
+         call HODLR_gpu_piece_list(headm, cut, headn, n, pgno1, cridx + 1, next, ptree, pl, np)
+         call HODLR_gpu_piece_list(headm + cut, m - cut, headn, n, pgno2, cridx + 1, next, ptree, pl, np)
+      endif
+   end subroutine HODLR_gpu_piece_list
+
+   !> The estimated cost of compressing a piece (rows headm .. headm+m-1,
+   !> columns headn .. headn+n-1): (m + n) r^2 with its rank r taken to fall
+   !> with the gap between the bounding boxes of its row and column points
+   !> relative to their size (m + n without the points)
+   real(kind=8) function HODLR_gpu_piece_cost(msh, headm, m, headn, n)
+      implicit none
+      type(mesh)::msh
+      integer headm, m, headn, n
+      integer i, d, nd
+      real(kind=8) :: lo(3, 2), hi(3, 2), gap, diam, x
+
+      HODLR_gpu_piece_cost = dble(m + n)
+      if (.not. allocated(msh%xyz) .or. .not. allocated(msh%new2old)) return
+      nd = size(msh%xyz, 1)
+      if (nd < 1 .or. nd > 3) return
+      lo = huge(1d0)
+      hi = -huge(1d0)
+      do i = headm, headm + m - 1
+         do d = 1, nd
+            x = msh%xyz(d, msh%new2old(i))
+            lo(d, 1) = min(lo(d, 1), x)
+            hi(d, 1) = max(hi(d, 1), x)
+         enddo
+      enddo
+      do i = headn, headn + n - 1
+         do d = 1, nd
+            x = msh%xyz(d, msh%new2old(i))
+            lo(d, 2) = min(lo(d, 2), x)
+            hi(d, 2) = max(hi(d, 2), x)
+         enddo
+      enddo
+      gap = 0
+      do d = 1, nd
+         gap = gap + max(0d0, lo(d, 1) - hi(d, 2), lo(d, 2) - hi(d, 1))**2
+      enddo
+      gap = sqrt(gap)
+      diam = max(sqrt(sum((hi(1:nd, 1) - lo(1:nd, 1))**2)), sqrt(sum((hi(1:nd, 2) - lo(1:nd, 2))**2)), 1d-300)
+      HODLR_gpu_piece_cost = dble(m + n)/(1d0 + 4d0*gap/diam)**2
+   end function HODLR_gpu_piece_cost
+
+   !> The pieces of a block split over the ranks of group cgno
+   !> (HODLR_gpu_split with nextra >= 0), compressed by BACA on the GPUs of
+   !> the group in a static schedule: the pieces, largest estimated cost
+   !> first (HODLR_gpu_piece_cost), each to the rank of least estimated load
+   !> (its owner if nearly as idle), the random first columns seeded by the
+   !> piece (the same whichever rank computes it); the pieces computed off
+   !> their owner then move to it.  leaves: this rank's pieces; out: pid(:, i)
+   !> the ids of the device factors U, V of leaves(i) and its rank
+   subroutine HODLR_gpu_balanced_pieces(gpu, blk, cgno, fgno, nextra, leaves, nleaf, option, stats, msh, ker, ptree, &
+                                        gout, pid)
+      implicit none
+      type(c_ptr) :: gpu
+      type(matrixblock)::blk
+      integer cgno, fgno, nextra, nleaf
+      type(hodlr_gpu_blkptr) :: leaves(:)
+      type(Hoption)::option
+      type(Hstat)::stats
+      type(mesh)::msh
+      type(kernelquant)::ker
+      type(proctree)::ptree
+      real(c_double) :: gout(6)
+      integer :: pid(:, :)
+      integer, allocatable :: pl(:, :), asg(:), order(:), rk(:), seeds(:), mine(:), rnk(:), sreq(:), rreq(:), leafof(:)
+      integer, allocatable :: tid(:, :)
+      integer(c_int) :: rows_c, cols_c, idu, idv
+      real(kind=8), allocatable :: cost(:), load(:)
+      type(matrixblock), allocatable, target :: tmp(:)
+      type(hodlr_gpu_blkptr), allocatable :: list(:)
+      integer np, nproc, head, k, q, i, j, b, nmine, ierr, sb, comm, crank, nsr, nrr, own, npass, nblkit, nu0, nv0
+      integer, parameter :: tag0 = 7400
+      real(kind=8) :: x, thost, tcore, trec
+
+      comm = ptree%pgrp(cgno)%Comm
+      nproc = ptree%pgrp(cgno)%nproc
+      head = ptree%pgrp(cgno)%head
+      crank = ptree%MyID - head
+      ! all pieces, the same list and schedule on every rank
+      allocate (pl(5, 4096))
+      np = 0
+      call HODLR_gpu_piece_list(blk%headm, blk%M, blk%headn, blk%N, cgno, 0, nextra, ptree, pl, np)
+      allocate (cost(np), order(np), asg(np), load(0:nproc - 1), leafof(np), rk(np))
+      do k = 1, np
+         cost(k) = HODLR_gpu_piece_cost(msh, pl(1, k), pl(2, k), pl(3, k), pl(4, k))
+         order(k) = k
+      enddo
+      do i = 2, np  ! by decreasing cost (insertion sort, stable)
+         k = order(i)
+         j = i - 1
+         do while (j >= 1)
+            if (cost(order(j)) >= cost(k)) exit
+            order(j + 1) = order(j)
+            j = j - 1
+         enddo
+         order(j + 1) = k
+      enddo
+      load = 0
+      do i = 1, np
+         k = order(i)
+         own = pl(5, k) - head
+         q = minloc(load, 1) - 1
+         if (load(own) <= load(q) + 0.1d0*cost(k)) q = own
+         asg(k) = q
+         load(q) = load(q) + cost(k)
+      enddo
+      if (crank == 0) then
+         call random_number(x)
+         sb = int(x*50000d0)
+      endif
+      call MPI_BCAST(sb, 1, MPI_INTEGER, 0, comm, ierr)
+      leafof = 0
+      do b = 1, nleaf
+         do k = 1, np
+            if (pl(1, k) == leaves(b)%p%headm .and. pl(2, k) == leaves(b)%p%M .and. pl(3, k) == leaves(b)%p%headn &
+                .and. pl(4, k) == leaves(b)%p%N .and. pl(5, k) == ptree%MyID) leafof(k) = b
+         enddo
+      enddo
+      call assert(count(leafof > 0) == nleaf, 'HODLR_gpu_balanced_pieces: pieces and leaves differ')
+      ! this rank's pieces, largest first: its leaves, or temporaries for the pieces of other ranks
+      nmine = count(asg == crank)
+      allocate (list(max(1, nmine)), seeds(max(1, nmine)), mine(max(1, nmine)), rnk(max(1, nmine)), tmp(max(1, nmine)))
+      nmine = 0
+      do i = 1, np
+         k = order(i)
+         if (asg(k) /= crank) cycle
+         nmine = nmine + 1
+         mine(nmine) = k
+         seeds(nmine) = sb + k
+         if (leafof(k) > 0) then
+            list(nmine)%p => leaves(leafof(k))%p
+         else
+            tmp(nmine)%headm = pl(1, k)
+            tmp(nmine)%M = pl(2, k)
+            tmp(nmine)%headn = pl(3, k)
+            tmp(nmine)%N = pl(4, k)
+            tmp(nmine)%level_butterfly = 0
+            list(nmine)%p => tmp(nmine)
+         endif
+      enddo
+      gout = 0
+      allocate (tid(3, max(1, nmine)))
+      tid = 0
+      call HODLR_gpu_addend_prefetch(gpu, ker, list, nmine, option, ptree, fgno, nu0, nv0)
+      if (nmine > 0) call HODLR_gpu_baca_blocks(gpu, list, nmine, option, stats, msh, ker, ptree, rnk, gout, thost, &
+                                                tcore, trec, npass, nblkit, seeds, dids=tid)
+      call HODLR_gpu_addend_release(gpu, ker, option, nu0, nv0)
+      ! (the entries through the host: every rank's rounds done before the group's collectives)
+      if (HODLR_gpu_entries_on_host(gpu)) call HODLR_entry_rounds_end(option, msh, ker, ptree, stats, .false.)
+      ! the ranks of all pieces; this rank's own pieces stay on the device, the others move to their
+      ! owner (through the host)
+      rk = 0
+      do b = 1, nmine
+         rk(mine(b)) = rnk(b)
+         if (leafof(mine(b)) > 0) pid(:, leafof(mine(b))) = tid(:, b)
+      enddo
+      call MPI_ALLREDUCE(MPI_IN_PLACE, rk, np, MPI_INTEGER, MPI_MAX, comm, ierr)
+      allocate (sreq(2*np), rreq(2*np))
+      nsr = 0
+      nrr = 0
+      do b = 1, nmine
+         k = mine(b)
+         own = pl(5, k) - head
+         if (own == crank) cycle
+         allocate (tmp(b)%ButterflyU%blocks(1), tmp(b)%ButterflyV%blocks(1))
+         allocate (tmp(b)%ButterflyU%blocks(1)%matrix(pl(2, k), rk(k)), tmp(b)%ButterflyV%blocks(1)%matrix(pl(4, k), rk(k)))
+         idu = tid(1, b)
+         idv = tid(2, b)
+         call c_bpack_gpu_dm_download(gpu, idu, c_loc(tmp(b)%ButterflyU%blocks(1)%matrix(1, 1)))
+         call c_bpack_gpu_dm_download(gpu, idv, c_loc(tmp(b)%ButterflyV%blocks(1)%matrix(1, 1)))
+         call c_bpack_gpu_dm_free(gpu, idu)
+         call c_bpack_gpu_dm_free(gpu, idv)
+         nsr = nsr + 1
+         call MPI_ISEND(tmp(b)%ButterflyU%blocks(1)%matrix, pl(2, k)*rk(k), MPI_DT, own, tag0 + 2*k, comm, sreq(nsr), ierr)
+         nsr = nsr + 1
+         call MPI_ISEND(tmp(b)%ButterflyV%blocks(1)%matrix, pl(4, k)*rk(k), MPI_DT, own, tag0 + 2*k + 1, comm, sreq(nsr), ierr)
+      enddo
+      do k = 1, np
+         b = leafof(k)
+         if (b == 0 .or. asg(k) == crank) cycle
+         allocate (leaves(b)%p%ButterflyU%blocks(1), leaves(b)%p%ButterflyV%blocks(1))
+         allocate (leaves(b)%p%ButterflyU%blocks(1)%matrix(pl(2, k), rk(k)), leaves(b)%p%ButterflyV%blocks(1)%matrix(pl(4, k), rk(k)))
+         nrr = nrr + 1
+         call MPI_IRECV(leaves(b)%p%ButterflyU%blocks(1)%matrix, pl(2, k)*rk(k), MPI_DT, asg(k), tag0 + 2*k, comm, &
+                        rreq(nrr), ierr)
+         nrr = nrr + 1
+         call MPI_IRECV(leaves(b)%p%ButterflyV%blocks(1)%matrix, pl(4, k)*rk(k), MPI_DT, asg(k), tag0 + 2*k + 1, comm, &
+                        rreq(nrr), ierr)
+      enddo
+      if (nrr > 0) call MPI_WAITALL(nrr, rreq, MPI_STATUSES_IGNORE, ierr)
+      if (nsr > 0) call MPI_WAITALL(nsr, sreq, MPI_STATUSES_IGNORE, ierr)
+      do k = 1, np  ! the pieces received: to the device
+         b = leafof(k)
+         if (b == 0 .or. asg(k) == crank) cycle
+         cols_c = rk(k)
+         rows_c = pl(2, k)
+         call c_bpack_gpu_dm_alloc(gpu, rows_c, cols_c, c_loc(leaves(b)%p%ButterflyU%blocks(1)%matrix(1, 1)), idu)
+         rows_c = pl(4, k)
+         call c_bpack_gpu_dm_alloc(gpu, rows_c, cols_c, c_loc(leaves(b)%p%ButterflyV%blocks(1)%matrix(1, 1)), idv)
+         pid(:, b) = (/idu, idv, rk(k)/)
+         deallocate (leaves(b)%p%ButterflyU%blocks(1)%matrix, leaves(b)%p%ButterflyV%blocks(1)%matrix)
+         deallocate (leaves(b)%p%ButterflyU%blocks, leaves(b)%p%ButterflyV%blocks)
+      enddo
+      do b = 1, nmine
+         if (leafof(mine(b)) > 0) cycle
+         deallocate (tmp(b)%ButterflyU%blocks(1)%matrix, tmp(b)%ButterflyV%blocks(1)%matrix)
+         deallocate (tmp(b)%ButterflyU%blocks, tmp(b)%ButterflyV%blocks)
+      enddo
+      if (option%verbosity >= 2 .and. crank == 0) then
+         write (*, '(A,I4,A,I3,A,2ES10.3)') '    balanced pieces:', np, ' over', nproc, &
+            ' ranks; estimated load min, max', minval(load), maxval(load)
+      endif
+      deallocate (pl, cost, order, asg, load, leafof, rk, list, seeds, mine, rnk, tmp, sreq, rreq, tid)
+   end subroutine HODLR_gpu_balanced_pieces
+
+
+   !> The merge of the pieces of a shared block up the split tree
+   !> (LR_HMerge): for a column split, [U1 U2] = UU S VV by a truncated SVD
+   !> and V = [V1 VV1^T; V2 VV2^T] with S in VV; for a row split the same
+   !> with the roles of U and V swapped.  The factors stay in device memory
+   !> (ids of DistQr::dm_*, hodlr_gpu/hodlr_distqr.hpp): the pieces' factors
+   !> go to the device once, the decomposed side moves between the GPUs into
+   !> an even layout over the node's ranks (HODLR_gpu_dm_redist), the TSQR
+   !> runs there (c_bpack_gpu_dm_tsqr), and the other side's products too.
+   !> The pieces (leaves, nleaf) are on the device already: pid(:, i) the ids of
+   !> U, V of leaves(i) and its rank (HODLR_gpu_baca_blocks).  Out: the ids
+   !> uid, vid of this rank's rows of the node's factors, their layouts up, vp
+   !> over the node's group (rows of the node, from 1), the rank
+   recursive subroutine HODLR_gpu_hmerge(gpu, node, pgno, cridx, option, ptree, leaves, nleaf, pid, uid, vid, up, vp, rank)
+      implicit none
+      type(c_ptr) :: gpu
+      type(matrixblock), target::node
+      integer pgno, cridx, rank
+      type(Hoption)::option
+      type(proctree)::ptree
+      integer(c_int) :: uid, vid
+      integer, allocatable :: up(:, :), vp(:, :)
+      type(hodlr_gpu_blkptr) :: leaves(:)
+      integer nleaf, pid(:, :)
+      DT, allocatable, target :: sw(:, :), swp(:, :)
+      integer, allocatable :: up1(:, :), vp1(:, :), up2(:, :), vp2(:, :), dg(:, :), op(:, :), lay(:)
+      integer, allocatable :: xp1(:, :), xp2(:, :), op1(:, :), op2(:, :)
+      integer pgno1, pgno2, nproc, nproc1, nproc2, Maxgrp, dims(6), p, pp, gid, p1, p2, ierr, l, l_loc, r1, r2
+      integer m1, n1, m2, n2, o1, o2, o1_loc, o2_loc, lo, hi, comm, i
+      logical col, in1, in2
+      integer(c_int) :: u1, v1, u2, v2, xid, xnid, oid, rows_c, cols_c, m_c, k_c, n_c, c0_c, rn_c, a_c
+      real(c_double) :: tol_c, uf_c, tsec(5)
+      real(kind=8) :: tm0, tm1
+
+      if (.not. associated(node%sons)) then  ! a piece compressed by this rank alone (on the device)
+         p = 0
+         do i = 1, nleaf
+            if (associated(leaves(i)%p, node)) p = i
+         enddo
+         call assert(p > 0, 'HODLR_gpu_hmerge: a piece not in the list')
+         call assert(pid(1, p) /= 0 .and. pid(2, p) /= 0, 'HODLR_gpu_hmerge: a piece without its device factors')
+         uid = pid(1, p)
+         vid = pid(2, p)
+         rank = pid(3, p)
+         allocate (up(1, 2), vp(1, 2))
+         up(1, :) = (/1, node%M/)
+         vp(1, :) = (/1, node%N/)
+         return
+      endif
+      Maxgrp = 2**(ptree%nlevel) - 1
+      if (pgno*2 > Maxgrp) then
+         pgno1 = pgno
+         pgno2 = pgno
+      else
+         pgno1 = pgno*2
+         pgno2 = pgno*2 + 1
+      endif
+      nproc = ptree%pgrp(pgno)%nproc
+      nproc1 = ptree%pgrp(pgno1)%nproc
+      nproc2 = ptree%pgrp(pgno2)%nproc
+      in1 = IOwnPgrp(ptree, pgno1)
+      in2 = IOwnPgrp(ptree, pgno2)
+      r1 = 0
+      r2 = 0
+      u1 = 0
+      v1 = 0
+      u2 = 0
+      v2 = 0
+      if (in1) call HODLR_gpu_hmerge(gpu, node%sons(1, 1), pgno1, cridx + 1, option, ptree, leaves, nleaf, pid, u1, v1, up1, &
+                                     vp1, r1)
+      if (in2) call HODLR_gpu_hmerge(gpu, node%sons(2, 1), pgno2, cridx + 1, option, ptree, leaves, nleaf, pid, u2, v2, up2, &
+                                     vp2, r2)
+      ! sizes, ranks and the sons' layouts on every rank of the node
+      dims = 0
+      if (in1) dims(1:3) = (/node%sons(1, 1)%M, node%sons(1, 1)%N, r1/)
+      if (in2) dims(4:6) = (/node%sons(2, 1)%M, node%sons(2, 1)%N, r2/)
+      call MPI_ALLREDUCE(MPI_IN_PLACE, dims, 6, MPI_INTEGER, MPI_MAX, ptree%pgrp(pgno)%Comm, ierr)
+      m1 = dims(1)
+      n1 = dims(2)
+      r1 = dims(3)
+      m2 = dims(4)
+      n2 = dims(5)
+      r2 = dims(6)
+      allocate (lay(4*nproc1 + 4*nproc2))
+      lay = 0
+      if (in1 .and. ptree%MyID == ptree%pgrp(pgno1)%head) then
+         lay(1:2*nproc1) = reshape(up1, (/2*nproc1/))
+         lay(2*nproc1 + 1:4*nproc1) = reshape(vp1, (/2*nproc1/))
+      endif
+      if (in2 .and. ptree%MyID == ptree%pgrp(pgno2)%head) then
+         lay(4*nproc1 + 1:4*nproc1 + 2*nproc2) = reshape(up2, (/2*nproc2/))
+         lay(4*nproc1 + 2*nproc2 + 1:4*nproc1 + 4*nproc2) = reshape(vp2, (/2*nproc2/))
+      endif
+      call MPI_ALLREDUCE(MPI_IN_PLACE, lay, size(lay), MPI_INTEGER, MPI_MAX, ptree%pgrp(pgno)%Comm, ierr)
+      col = mod(cridx + 1, 2) == 0
+      allocate (xp1(nproc1, 2), op1(nproc1, 2), xp2(nproc2, 2), op2(nproc2, 2))
+      if (col) then  ! the sons share the rows: [U1 U2] is decomposed, V1 and V2 updated
+         xp1 = reshape(lay(1:2*nproc1), (/nproc1, 2/))
+         op1 = reshape(lay(2*nproc1 + 1:4*nproc1), (/nproc1, 2/))
+         xp2 = reshape(lay(4*nproc1 + 1:4*nproc1 + 2*nproc2), (/nproc2, 2/))
+         op2 = reshape(lay(4*nproc1 + 2*nproc2 + 1:4*nproc1 + 4*nproc2), (/nproc2, 2/))
+         call assert(m1 == m2, 'M1/=M2 in column merge (GPU)')
+         l = m1
+         o1 = n1
+         o2 = n2
+      else  ! the sons share the columns: [V1 V2] is decomposed, U1 and U2 updated
+         op1 = reshape(lay(1:2*nproc1), (/nproc1, 2/))
+         xp1 = reshape(lay(2*nproc1 + 1:4*nproc1), (/nproc1, 2/))
+         op2 = reshape(lay(4*nproc1 + 1:4*nproc1 + 2*nproc2), (/nproc2, 2/))
+         xp2 = reshape(lay(4*nproc1 + 2*nproc2 + 1:4*nproc1 + 4*nproc2), (/nproc2, 2/))
+         call assert(n1 == n2, 'N1/=N2 in row merge (GPU)')
+         l = n1
+         o1 = m1
+         o2 = m2
+      endif
+      ! the decomposed side in an even split of its l rows over the node's ranks
+      allocate (dg(nproc, 2))
+      do p = 1, nproc
+         dg(p, 1) = int((int(p - 1, 8)*l)/nproc) + 1
+         dg(p, 2) = int((int(p, 8)*l)/nproc)
+      enddo
+      pp = ptree%MyID - ptree%pgrp(pgno)%head + 1
+      l_loc = dg(pp, 2) - dg(pp, 1) + 1
+      tm0 = MPI_Wtime()
+      rows_c = l_loc
+      cols_c = r1 + r2
+      call c_bpack_gpu_dm_alloc(gpu, rows_c, cols_c, c_null_ptr, xid)
+      call HODLR_gpu_dm_redist(gpu, merge(u1, v1, col), xp1, pgno1, xid, 0, dg, pgno, r1, ptree)
+      call HODLR_gpu_dm_redist(gpu, merge(u2, v2, col), xp2, pgno2, xid, r1, dg, pgno, r2, ptree)
+      tm1 = MPI_Wtime()
+      hodlr_gpu_merge_time(1) = hodlr_gpu_merge_time(1) + tm1 - tm0
+      comm = ptree%pgrp(pgno)%Comm
+      tol_c = option%tol_comp
+      uf_c = BPACK_SafeUnderflow
+      tsec = 0
+      call c_bpack_gpu_dm_tsqr(gpu, comm, xid, tol_c, uf_c, rn_c, tsec, xnid)
+      rank = rn_c
+      hodlr_gpu_tsqr_time = hodlr_gpu_tsqr_time + tsec
+      call c_bpack_gpu_dm_free(gpu, xid)
+      allocate (sw(rank, r1 + r2))
+      call c_bpack_gpu_dm_fetch_sw(gpu, c_loc(sw(1, 1)))
+      tm0 = MPI_Wtime()
+      hodlr_gpu_merge_time(2) = hodlr_gpu_merge_time(2) + tm0 - tm1
+      ! the other side: son 1's rows (0 .. o1) then son 2's (o1 .. o1+o2), each times its part of sw
+      o1_loc = 0
+      o2_loc = 0
+      if (in1) then
+         p1 = ptree%MyID - ptree%pgrp(pgno1)%head + 1
+         o1_loc = op1(p1, 2) - op1(p1, 1) + 1
+      endif
+      if (in2) then
+         p2 = ptree%MyID - ptree%pgrp(pgno2)%head + 1
+         o2_loc = op2(p2, 2) - op2(p2, 1) + 1
+      endif
+      rows_c = o1_loc + o2_loc
+      cols_c = rank
+      call c_bpack_gpu_dm_alloc(gpu, rows_c, cols_c, c_null_ptr, oid)
+      n_c = rank
+      if (in1 .and. o1_loc > 0 .and. r1 > 0) then
+         allocate (swp(rank, r1))
+         swp = sw(:, 1:r1)
+         a_c = merge(v1, u1, col)
+         m_c = o1_loc
+         k_c = r1
+         c0_c = 0
+         call c_bpack_gpu_dm_gemm_nt(gpu, a_c, m_c, k_c, c_loc(swp(1, 1)), n_c, oid, c0_c)
+         deallocate (swp)
+      endif
+      if (in2 .and. o2_loc > 0 .and. r2 > 0) then
+         allocate (swp(rank, r2))
+         swp = sw(:, r1 + 1:r1 + r2)
+         a_c = merge(v2, u2, col)
+         m_c = o2_loc
+         k_c = r2
+         c0_c = o1_loc
+         call c_bpack_gpu_dm_gemm_nt(gpu, a_c, m_c, k_c, c_loc(swp(1, 1)), n_c, oid, c0_c)
+         deallocate (swp)
+      endif
+      if (u1 /= 0) call c_bpack_gpu_dm_free(gpu, u1)
+      if (v1 /= 0) call c_bpack_gpu_dm_free(gpu, v1)
+      if (u2 /= 0) call c_bpack_gpu_dm_free(gpu, u2)
+      if (v2 /= 0) call c_bpack_gpu_dm_free(gpu, v2)
+      hodlr_gpu_merge_time(3) = hodlr_gpu_merge_time(3) + MPI_Wtime() - tm0
+      ! the node's layouts: the decomposed side even, the other son 1's rows then son 2's after o1
+      allocate (op(nproc, 2))
+      do p = 1, nproc
+         gid = ptree%pgrp(pgno)%head + p - 1
+         lo = huge(1)
+         hi = 0
+         if (gid >= ptree%pgrp(pgno1)%head .and. gid < ptree%pgrp(pgno1)%head + nproc1) then
+            p1 = gid - ptree%pgrp(pgno1)%head + 1
+            lo = op1(p1, 1)
+            hi = op1(p1, 2)
+         endif
+         if (gid >= ptree%pgrp(pgno2)%head .and. gid < ptree%pgrp(pgno2)%head + nproc2) then
+            p2 = gid - ptree%pgrp(pgno2)%head + 1
+            lo = min(lo, o1 + op2(p2, 1))
+            hi = max(hi, o1 + op2(p2, 2))
+         endif
+         op(p, :) = (/lo, hi/)
+      enddo
+      if (col) then
+         uid = xnid
+         vid = oid
+         call move_alloc(dg, up)
+         call move_alloc(op, vp)
+      else
+         vid = xnid
+         uid = oid
+         call move_alloc(dg, vp)
+         call move_alloc(op, up)
+      endif
+      deallocate (lay, sw, xp1, op1, xp2, op2)
+      if (allocated(up1)) deallocate (up1)
+      if (allocated(vp1)) deallocate (vp1)
+      if (allocated(up2)) deallocate (up2)
+      if (allocated(vp2)) deallocate (vp2)
+      deallocate (node%sons)
+   end subroutine HODLR_gpu_hmerge
+
+   !> The entries the GPU construction asks for when the matrix has no GPU
+   !> evaluator (HodlrConstruct's host entries, c_bpack_hodlr_gpu_baca_begin):
+   !> nblk sub-blocks, sub-block b with nr(b) rows and nc(b) columns, their
+   !> rows and columns (1-based, tree order) packed in rows and cols, the
+   !> values to out (column-major, packed in the same order).  One round of
+   !> the application's block extraction (element_Zmn_blocklist_user: with
+   !> elem_extract=1 collective over ptree%Comm, see HODLR_entry_rounds_end)
+   subroutine HODLR_gpu_host_entries(ctx, nblk, nr, nc, rows, cols, out) bind(c, name="c_bpack_hodlr_gpu_host_entries")
+      implicit none
+      type(c_ptr), value :: ctx, out
+      integer(c_int) :: nblk, nr(*), nc(*), rows(*), cols(*)
+      type(hodlr_gpu_entry_ctx), pointer :: q
+      type(intersect), allocatable :: submats(:)
+      DT, pointer :: vals(:)
+      integer b, passflag
+      integer(kind=8) :: ro, co, vo, nv
+
+      call c_f_pointer(ctx, q)
+      allocate (submats(nblk))
+      ro = 0
+      co = 0
+      nv = 0
+      do b = 1, nblk
+         submats(b)%nr = nr(b)
+         submats(b)%nc = nc(b)
+         allocate (submats(b)%rows(nr(b)), submats(b)%cols(nc(b)))
+         allocate (submats(b)%dat(nr(b), nc(b)))
+         submats(b)%rows = rows(ro + 1:ro + nr(b))
+         submats(b)%cols = cols(co + 1:co + nc(b))
+         submats(b)%dat = 0
+         ro = ro + nr(b)
+         co = co + nc(b)
+         nv = nv + int(nr(b), 8)*nc(b)
+      enddo
+      passflag = 0
+      ! (the low-rank entry term, if any, added by the device: HodlrConstruct::host_fill)
+      if (allocated(q%ker%addend)) q%ker%addend%skip = q%ker%addend%on_device
+      call element_Zmn_blocklist_user(submats, nblk, q%msh, q%option, q%ker, 0, passflag, q%ptree, q%stats)
+      if (allocated(q%ker%addend)) q%ker%addend%skip = .false.
+      call c_f_pointer(out, vals, [max(nv, 1_8)])
+      vo = 0
+      do b = 1, nblk
+         if (nr(b) > 0 .and. nc(b) > 0) vals(vo + 1:vo + int(nr(b), 8)*nc(b)) = reshape(submats(b)%dat, [nr(b)*nc(b)])
+         vo = vo + int(nr(b), 8)*nc(b)
+         deallocate (submats(b)%rows, submats(b)%cols, submats(b)%dat)
+      enddo
+      deallocate (submats)
+   end subroutine HODLR_gpu_host_entries
+
+   !> |U1 V1^T - U2 V2^T| / |U2 V2^T| of a block whose factors (this rank's
+   !> rows, in the block's layout M_p, N_p) may be spread over the ranks of
+   !> its group, from a few fixed probe vectors (no random numbers drawn)
+   real(kind=8) function HODLR_gpu_lr_diff_dist(u1, v1, u2, v2, blk, k1, k2, ptree)
+      implicit none
+      type(matrixblock)::blk
+      integer k1, k2
+      DT::u1(:, :), v1(:, :), u2(:, :), v2(:, :)
+      type(proctree)::ptree
+      DT, allocatable :: x(:, :), t1(:, :), t2(:, :), y1(:, :), y2(:, :)
+      integer, parameter :: nv = 4
+      integer m, n, pp, j0, i, j, ierr
+      real(kind=8) :: nd(2)
+
+      pp = ptree%MyID - ptree%pgrp(blk%pgno)%head + 1
+      m = blk%M_p(pp, 2) - blk%M_p(pp, 1) + 1
+      n = blk%N_p(pp, 2) - blk%N_p(pp, 1) + 1
+      j0 = blk%N_p(pp, 1)
+      allocate (x(max(1, n), nv), t1(k1, nv), t2(k2, nv), y1(max(1, m), nv), y2(max(1, m), nv))
+      do j = 1, nv
+         do i = 1, n
+#if DAT==0 || DAT==2
+            x(i, j) = cmplx(sin(0.37d0*(j0 + i - 1) + 1.91d0*j), cos(0.73d0*(j0 + i - 1) - 0.53d0*j), kind=8)
+#else
+            x(i, j) = sin(0.37d0*(j0 + i - 1) + 1.91d0*j)
+#endif
+         enddo
+      enddo
+      t1 = 0
+      t2 = 0
+      y1 = 0
+      y2 = 0
+      if (n > 0) then
+         call gemmf90(v1, size(v1, 1), x, max(1, n), t1, k1, 'T', 'N', k1, nv, n, BPACK_cone, BPACK_czero)
+         call gemmf90(v2, size(v2, 1), x, max(1, n), t2, k2, 'T', 'N', k2, nv, n, BPACK_cone, BPACK_czero)
+      endif
+      call MPI_ALLREDUCE(MPI_IN_PLACE, t1, k1*nv, MPI_DT, MPI_SUM, ptree%pgrp(blk%pgno)%Comm, ierr)
+      call MPI_ALLREDUCE(MPI_IN_PLACE, t2, k2*nv, MPI_DT, MPI_SUM, ptree%pgrp(blk%pgno)%Comm, ierr)
+      if (m > 0) then
+         call gemmf90(u1, size(u1, 1), t1, k1, y1, max(1, m), 'N', 'N', m, nv, k1, BPACK_cone, BPACK_czero)
+         call gemmf90(u2, size(u2, 1), t2, k2, y2, max(1, m), 'N', 'N', m, nv, k2, BPACK_cone, BPACK_czero)
+      endif
+      nd(1) = fnorm(y1 - y2, max(1, m), nv)**2
+      nd(2) = fnorm(y2, max(1, m), nv)**2
+      call MPI_ALLREDUCE(MPI_IN_PLACE, nd, 2, MPI_DOUBLE_PRECISION, MPI_SUM, ptree%pgrp(blk%pgno)%Comm, ierr)
+      HODLR_gpu_lr_diff_dist = sqrt(nd(1)/max(nd(2), tiny(1d0)))
+      deallocate (x, t1, t2, y1, y2)
+   end function HODLR_gpu_lr_diff_dist
+
+
+   subroutine HODLR_gpu_baca_blocks(gpu, blks, nb, option, stats, msh, ker, ptree, rnk, gout, thost, tcore, trec, npass, &
+                                    nblkit, seeds, keep, dids)
+      implicit none
+      type(c_ptr) :: gpu
+      integer nb
+      type(hodlr_gpu_blkptr) :: blks(nb)
+      type(Hoption), target::option
+      type(Hstat), target::stats
+      type(mesh), target::msh
+      type(kernelquant), target::ker  ! (the application's callbacks: the entries through the host without a GPU evaluator)
+      type(proctree), target::ptree
+      integer rnk(nb)
+      integer, optional :: seeds(nb)  ! (the random first column of block b from a stream seeded by seeds(b))
+      logical, optional :: keep       ! (the blocks' final factors: their device copies kept for HODLR_gpu_upload_forward)
+      integer, optional :: dids(3, nb)  ! (the factors left on the device instead: ids of U, V (DistQr::dm_*) and the rank)
+
+      type ilist
+         integer, allocatable :: v(:)
+      end type ilist
+      type(matrixblock), pointer::blk
+      type(ilist), allocatable :: kcols(:), krows(:)
+      integer b, a, ii, i, j, k, r, u, nold, rn, cr, cc, iii, tmpn, edge, maxmn, nq
+      integer total, off, woff, joff, goff, npass, nblkit
+      integer, allocatable :: rank(:), rank0(:), itr(:), itrmax(:), rmin(:), perms(:), sel(:)
+      integer, allocatable :: nnm(:, :), nnn(:, :)  ! (a block's knn lists of its rows, columns)
+      integer, allocatable :: coff(:), jof(:), ruw(:), jpw(:)
+      integer(c_int), allocatable :: mm(:), nn(:), rest(:), bl(:), rul(:), jpl(:), rskl(:), rnl(:), ncl(:), nrl(:)
+      integer(c_int), allocatable :: colsl(:), rowsl(:)
+      integer(c_int64_t), allocatable :: r0(:), c0(:)
+      integer(c_int) :: nac, nap, bc, mode, knnflag, variant
+      real(kind=8), allocatable :: normA(:), normUV(:)
+      logical, allocatable :: active(:)
+      DT, allocatable, target :: cores(:), ww(:), wl(:), grams(:)
+      type(c_ptr), allocatable :: uptr(:), vptr(:)
+      real(c_double) :: scale, gout(6)
+      real(kind=8) :: tol, flops, fl, s, inner, t0, thost, tcore, trec
+      real(c_double) :: tol_c, uf_c
+      integer(c_int) :: keep_c, idu, idv, rows_c, cols_c
+      integer(c_int), allocatable :: idl(:)
+      integer nseed
+      integer, allocatable :: seed_save(:), seed_b(:)
+      type(hodlr_gpu_entry_ctx), target :: ectx
+      type(c_funptr) :: host_fn
+      type(c_ptr) :: host_ctx
+
+      if (nb == 0) return
+      if (present(seeds)) then
+         call random_seed(size=nseed)
+         allocate (seed_save(nseed), seed_b(nseed))
+         call random_seed(get=seed_save)
+      endif
+      maxmn = 1
+      allocate (r0(nb), c0(nb), mm(nb), nn(nb), rest(nb), rank(nb), rank0(nb), itr(nb), itrmax(nb), rmin(nb))
+      allocate (normA(nb), normUV(nb), active(nb), bl(nb), rul(nb), rskl(nb), rnl(nb), coff(nb + 1), jof(nb + 1))
+      allocate (ruw(nb))
+      do b = 1, nb
+         blk => blks(b)%p
+         r0(b) = blk%headm - 1
+         c0(b) = blk%headn - 1
+         mm(b) = blk%M
+         nn(b) = blk%N
+         rest(b) = min(option%BACA_Batch, min(blk%M, blk%N))
+         rmin(b) = min(blk%M, blk%N)
+         itrmax(b) = floor_safe(min(blk%M, blk%N)/dble(rest(b)))*2
+         maxmn = max(maxmn, blk%M, blk%N)
+      enddo
+
+      scale = option%scale_factor
+      mode = option%HODLR_use_gpu
+      variant = option%RecLR_leaf
+      nac = nb
+      ! (no GPU evaluator: each panel's entries through the host, one round of the application's block extraction)
+      host_fn = c_null_funptr
+      host_ctx = c_null_ptr
+      if (HODLR_gpu_entries_on_host(gpu)) then
+         ectx%option => option
+         ectx%msh => msh
+         ectx%ker => ker
+         ectx%ptree => ptree
+         ectx%stats => stats
+         host_fn = c_funloc(HODLR_gpu_host_entries)
+         host_ctx = c_loc(ectx)
+      endif
+      call c_bpack_hodlr_gpu_baca_begin(gpu, scale, mode, variant, nac, r0, mm, c0, nn, rest, host_fn, host_ctx)
+      tol = option%tol_comp
+      rank = 0
+      rank0 = 0
+      itr = 0
+      normA = 0
+      normUV = 0
+      active = .true.
+      thost = 0
+      tcore = 0
+      trec = 0
+      flops = 0
+      allocate (perms(maxmn))
+
+      !>**** the nearest neighbours first (option%knn > 0, BACA without overlap)
+      if (option%knn > 0 .and. option%RecLR_leaf == BACANOVER) then
+         t0 = MPI_Wtime()
+         allocate (kcols(nb), krows(nb), ncl(nb), nrl(nb))
+         nac = 0
+         do b = 1, nb
+            blk => blks(b)%p
+            allocate (sel(max(blk%M, blk%N)*option%knn))
+            allocate (nnm(blk%M, option%knn), nnn(blk%N, option%knn))
+            call BPACK_knn_fetch_range(msh, option, blk%headm, blk%M, nnm)
+            call BPACK_knn_fetch_range(msh, option, blk%headn, blk%N, nnn)
+            cc = 0
+            do i = 1, blk%M
+               do iii = 1, option%knn
+                  if (nnm(i, iii) >= blk%headn .and. nnm(i, iii) <= blk%headn + blk%N - 1) then
+                     cc = cc + 1
+                     sel(cc) = nnm(i, iii) + 1 - blk%headn
+                  endif
+               enddo
+            enddo
+            tmpn = cc
+            if (cc > 0) call remove_dup_int(sel, tmpn, cc)
+            if (cc > 0) kcols(b)%v = sel(1:cc)
+            cr = 0
+            do j = 1, blk%N
+               do iii = 1, option%knn
+                  if (nnn(j, iii) >= blk%headm .and. nnn(j, iii) <= blk%headm + blk%M - 1) then
+                     cr = cr + 1
+                     sel(cr) = nnn(j, iii) + 1 - blk%headm
+                  endif
+               enddo
+            enddo
+            tmpn = cr
+            if (cr > 0) call remove_dup_int(sel, tmpn, cr)
+            if (cr > 0) krows(b)%v = sel(1:cr)
+            deallocate (sel, nnm, nnn)
+            if (cr > 0 .and. cc > 0) then
+               nac = nac + 1
+               bl(nac) = b
+               ncl(nac) = cc
+               nrl(nac) = cr
+            endif
+         enddo
+         if (nac > 0) then
+            allocate (colsl(max(1, sum(ncl(1:nac)))), rowsl(max(1, sum(nrl(1:nac)))))
+            coff(1) = 0
+            jof(1) = 0
+            off = 0
+            joff = 0
+            do a = 1, nac
+               b = bl(a)
+               colsl(off + 1:off + ncl(a)) = kcols(b)%v
+               rowsl(joff + 1:joff + nrl(a)) = krows(b)%v
+               off = off + ncl(a)
+               joff = joff + nrl(a)
+               coff(a + 1) = coff(a) + ncl(a)*nrl(a)
+               jof(a + 1) = jof(a) + ncl(a)
+            enddo
+            allocate (cores(max(1, coff(nac + 1))), ww(max(1, coff(nac + 1))), jpw(max(1, jof(nac + 1))))
+            thost = thost + MPI_Wtime() - t0
+            call c_bpack_hodlr_gpu_baca_knn_panels(gpu, nac, bl, ncl, colsl, nrl, rowsl, c_loc(cores))
+            t0 = MPI_Wtime()
+#ifdef HAVE_OPENMP
+            !$omp parallel do default(shared) private(a, b, fl) reduction(+:flops) schedule(dynamic) &
+            !$omp num_threads(HODLR_gpu_host_threads())
+#endif
+            do a = 1, nac
+               b = bl(a)
+               call HODLR_gpu_baca_core(nrl(a), ncl(a), cores(coff(a) + 1), tol, rmin(b), huge(1), ruw(a), &
+                                        jpw(jof(a) + 1), ww(coff(a) + 1), fl)
+               flops = flops + fl
+            enddo
+#ifdef HAVE_OPENMP
+            !$omp end parallel do
+#endif
+            allocate (wl(max(1, coff(nac + 1))), jpl(max(1, jof(nac + 1))))
+            nap = 0
+            woff = 0
+            joff = 0
+            do a = 1, nac
+               b = bl(a)
+               u = ruw(a)
+               if (u <= 0) cycle
+               nap = nap + 1
+               rul(nap) = u
+               rskl(nap) = 0
+               jpl(joff + 1:joff + u) = jpw(jof(a) + 1:jof(a) + u)
+               joff = joff + u
+               wl(woff + 1:woff + u*nrl(a)) = ww(coff(a) + 1:coff(a) + u*nrl(a))
+               woff = woff + u*nrl(a)
+               rank(b) = u
+               rank0(b) = u
+               bl(nap) = b
+            enddo
+            thost = thost + MPI_Wtime() - t0
+            knnflag = 1
+            goff = 0
+            do a = 1, nap
+               goff = goff + 2*rul(a)*rul(a)
+            enddo
+            allocate (grams(max(1, goff)))
+            if (nap > 0) call c_bpack_hodlr_gpu_baca_append(gpu, knnflag, nap, bl, rul, jpl, c_loc(wl), rskl, &
+                                                            c_loc(grams))
+            ! (the seed's norm starts that of the approximation, normA, so that the iterations stop relative to the
+            ! whole block, as LR_BACA_noOverlap; normUV = normA: at least one iteration)
+            goff = 0
+            do a = 1, nap
+               b = bl(a)
+               u = rul(a)
+               s = 0
+               do i = 1, u*u
+                  s = s + dble(grams(goff + i)*grams(goff + u*u + i))
+               enddo
+               normUV(b) = sqrt(max(s, 0d0))
+               normA(b) = normUV(b)
+               goff = goff + 2*u*u
+            enddo
+            deallocate (colsl, rowsl, cores, ww, jpw, wl, jpl, grams)
+         endif
+         deallocate (kcols, krows, ncl, nrl)
+      endif
+
+      !>**** BACA iterations
+      knnflag = 0
+      npass = 0
+      nblkit = 0
+      do
+         ! the blocks that go on (the loop test of the CPU), with their first columns
+         nac = 0
+         do b = 1, nb
+            if (.not. active(b)) cycle
+            if (.not. (normUV(b) >= tol*normA(b) .and. itr(b) < itrmax(b))) then
+               active(b) = .false.
+               cycle
+            endif
+            if (rank(b) == 0) then
+               if (present(seeds)) then
+                  do i = 1, nseed
+                     seed_b(i) = mod(seeds(b), 100000)*7919 + i*104729 + 1
+                  enddo
+                  call random_seed(put=seed_b)
+               endif
+               call rperm(nn(b), perms)
+               bc = b
+               call c_bpack_hodlr_gpu_baca_set_columns(gpu, bc, perms)
+            endif
+            nac = nac + 1
+            bl(nac) = b
+         enddo
+         if (nac == 0) exit
+         npass = npass + 1
+         nblkit = nblkit + nac
+
+         coff(1) = 0
+         jof(1) = 0
+         do a = 1, nac
+            coff(a + 1) = coff(a) + rest(bl(a))**2
+            jof(a + 1) = jof(a) + rest(bl(a))
+         enddo
+         allocate (cores(max(1, coff(nac + 1))), ww(max(1, coff(nac + 1))), jpw(max(1, jof(nac + 1))))
+         call c_bpack_hodlr_gpu_baca_panels(gpu, nac, bl, c_loc(cores))
+
+         ! the cores: rank-revealing QR, W = R11^{-1} Q1^H, the rank update
+         t0 = MPI_Wtime()
+#ifdef HAVE_OPENMP
+         !$omp parallel do default(shared) private(a, b, r, fl) reduction(+:flops) schedule(dynamic) &
+         !$omp num_threads(HODLR_gpu_host_threads())
+#endif
+         do a = 1, nac
+            b = bl(a)
+            r = rest(b)
+            call HODLR_gpu_baca_core(r, r, cores(coff(a) + 1), tol, huge(1), rmin(b) - rank(b), ruw(a), &
+                                     jpw(jof(a) + 1), ww(coff(a) + 1), fl)
+            flops = flops + fl
+         enddo
+#ifdef HAVE_OPENMP
+         !$omp end parallel do
+#endif
+         allocate (wl(max(1, coff(nac + 1))), jpl(max(1, jof(nac + 1))))
+         nap = 0
+         woff = 0
+         joff = 0
+         goff = 0
+         do a = 1, nac
+            b = bl(a)
+            r = rest(b)
+            u = ruw(a)
+            if (u <= 0) then  ! (no rank found, or the rank is full)
+               active(b) = .false.
+               cycle
+            endif
+            nap = nap + 1
+            bl(nap) = b
+            rul(nap) = u
+            rskl(nap) = rank0(b)
+            jpl(joff + 1:joff + u) = jpw(jof(a) + 1:jof(a) + u)
+            joff = joff + u
+            wl(woff + 1:woff + u*r) = ww(coff(a) + 1:coff(a) + u*r)
+            woff = woff + u*r
+            goff = goff + 2*u*u + 2*(rank(b) - rank0(b))*u
+         enddo
+         thost = thost + MPI_Wtime() - t0
+         tcore = tcore + MPI_Wtime() - t0
+
+         if (nap > 0) then
+            allocate (grams(max(1, goff)))
+            call c_bpack_hodlr_gpu_baca_append(gpu, knnflag, nap, bl, rul, jpl, c_loc(wl), rskl, c_loc(grams))
+            ! norm of the update (LR_Fnorm) and of the approximation (LR_FnormUp)
+            goff = 0
+            do a = 1, nap
+               b = bl(a)
+               u = rul(a)
+               nold = rank(b) - rank0(b)
+               s = 0
+               do i = 1, u*u
+                  s = s + dble(grams(goff + i)*grams(goff + u*u + i))
+               enddo
+               normUV(b) = sqrt(max(s, 0d0))
+               goff = goff + 2*u*u
+               inner = 0
+               do i = 1, nold*u
+                  inner = inner + 2*dble(grams(goff + i)*grams(goff + nold*u + i))
+               enddo
+               goff = goff + 2*nold*u
+               rank(b) = rank(b) + u
+               normA(b) = sqrt(normA(b)**2d0 + normUV(b)**2d0 + inner)
+               if (normA(b) > BPACK_SafeUnderflow) then
+                  itr(b) = itr(b) + 1
+               else
+                  active(b) = .false.
+               endif
+            enddo
+            deallocate (grams)
+         endif
+         deallocate (cores, ww, jpw, wl, jpl)
+      enddo
+
+      !>**** recompression (LR_ReCompression) of the blocks of positive rank
+      nq = 0
+      do b = 1, nb
+         if (rank(b) > 0) then
+            nq = nq + 1
+            bl(nq) = b
+         endif
+      enddo
+      if (nq > 0) then
+         ! all on the device (HodlrConstruct::recompress), then the new factors to the host, or
+         ! left on the device as merge matrices (dids, for HODLR_gpu_hmerge)
+         nac = nq
+         tol_c = option%tol_comp
+         uf_c = BPACK_SafeUnderflow
+         call c_bpack_hodlr_gpu_baca_recompress(gpu, nac, bl, tol_c, uf_c, rnl)
+         if (present(dids)) then
+            allocate (idl(2*nq))
+            call c_bpack_hodlr_gpu_baca_to_dm(gpu, nac, bl, rnl, idl)
+            do a = 1, nq
+               dids(:, bl(a)) = (/idl(2*a - 1), idl(2*a), rnl(a)/)
+            enddo
+            deallocate (idl)
+         else
+            allocate (uptr(nq), vptr(nq))
+            t0 = MPI_Wtime()
+            do a = 1, nq
+               b = bl(a)
+               rn = rnl(a)
+               blk => blks(b)%p
+               allocate (blk%ButterflyU%blocks(1), blk%ButterflyV%blocks(1))
+               allocate (blk%ButterflyU%blocks(1)%matrix(blk%M, rn), blk%ButterflyV%blocks(1)%matrix(blk%N, rn))
+               uptr(a) = c_loc(blk%ButterflyU%blocks(1)%matrix(1, 1))
+               vptr(a) = c_loc(blk%ButterflyV%blocks(1)%matrix(1, 1))
+            enddo
+            thost = thost + MPI_Wtime() - t0
+            trec = trec + MPI_Wtime() - t0
+            keep_c = 0
+            if (present(keep)) then
+               if (keep) keep_c = 1
+               if (keep .and. HODLR_gpu_defer_host(option)) keep_c = 2  ! (kept, the host arrays left unfilled)
+            endif
+            call c_bpack_hodlr_gpu_baca_download(gpu, nac, bl, rnl, uptr, vptr, keep_c)
+            deallocate (uptr, vptr)
+         endif
+      endif
+      call c_bpack_hodlr_gpu_baca_end(gpu, gout)
+      stats%Flop_Fill = stats%Flop_Fill + gout(5) + flops
+      stats%Time_Entry = stats%Time_Entry + gout(6)  ! (the device time of the entry evaluations)
+
+      ! the ranks; the blocks of rank 0 get zero factors of rank 1 (as LR_BACA_noOverlap)
+      nq = 0
+      do b = 1, nb
+         blk => blks(b)%p
+         if (rank(b) > 0) then
+            nq = nq + 1
+            rnk(b) = rnl(nq)
+         elseif (present(dids)) then
+            rnk(b) = 1
+            rows_c = blk%M
+            cols_c = 1
+            call c_bpack_gpu_dm_alloc(gpu, rows_c, cols_c, c_null_ptr, idu)
+            rows_c = blk%N
+            call c_bpack_gpu_dm_alloc(gpu, rows_c, cols_c, c_null_ptr, idv)
+            dids(:, b) = (/idu, idv, 1/)
+         else
+            rnk(b) = 1
+            allocate (blk%ButterflyU%blocks(1), blk%ButterflyV%blocks(1))
+            allocate (blk%ButterflyU%blocks(1)%matrix(blk%M, 1), blk%ButterflyV%blocks(1)%matrix(blk%N, 1))
+            blk%ButterflyU%blocks(1)%matrix = 0
+            blk%ButterflyV%blocks(1)%matrix = 0
+         endif
+      enddo
+      deallocate (r0, c0, mm, nn, rest, rank, rank0, itr, itrmax, rmin, normA, normUV, active, bl, rul, rskl, rnl)
+      deallocate (coff, jof, ruw, perms)
+      if (present(seeds)) then
+         call random_seed(put=seed_save)
+         deallocate (seed_save, seed_b)
+      endif
+   end subroutine HODLR_gpu_baca_blocks
+
+   !> The host step of BACA without overlap on one core C(I, J) (cr x cc),
+   !> as LR_BACA_noOverlap takes it: the rank of the update by the truncated
+   !> column-pivoted QR (geqp3modf90, tolerance tol), capped at pre_cap
+   !> before W and at post_cap after it (the CPU caps the knn step before and
+   !> the iterations after), jp(1:rankup) the pivots and w(1:rankup*cr) the
+   !> first rankup rows of W = R11^{-1} Q1^H (rankup x cr); rankup <= 0: no
+   !> update
+   subroutine HODLR_gpu_baca_core(cr, cc, core, tol, pre_cap, post_cap, rankup, jp, w, flops)
+      implicit none
+      integer cr, cc, pre_cap, post_cap, rankup, jp(*), i, ranknew
+      DT::core(cr, cc), w(*)
+      real(kind=8) :: tol, flops, flop
+      DT, allocatable :: a(:, :), tau(:), wt(:, :)
+      integer, allocatable :: jpvt(:)
+
+      flops = 0
+      allocate (a(cr, cc), tau(max(cr, cc)), jpvt(max(cr, cc)))
+      a = core
+      jpvt = 0
+      call geqp3modf90(a, jpvt, tau, tol, BPACK_SafeUnderflow, ranknew, flop=flop)
+      flops = flops + flop
+      rankup = min(ranknew, pre_cap)
+      if (rankup > 0) then
+         allocate (wt(cr, cr))
+         wt = 0
+         do i = 1, cr
+            wt(i, i) = 1
+         enddo
+         call un_or_mqrf90(a, tau, wt, 'L', 'C', cr, cr, rankup, flop=flop)
+         flops = flops + flop
+         call trsmf90(a, wt, 'L', 'U', 'N', 'N', rankup, cr, flop=flop)
+         flops = flops + flop
+         rankup = min(rankup, post_cap)
+         if (rankup > 0) then
+            w(1:rankup*cr) = reshape(wt(1:rankup, 1:cr), (/rankup*cr/))
+            jp(1:rankup) = jpvt(1:rankup)
+         endif
+         deallocate (wt)
+      endif
+      deallocate (a, tau, jpvt)
+   end subroutine HODLR_gpu_baca_core
+
+   !> The dense leaves (level Maxlevel+1) evaluated on the GPU, as
+   !> Full_construction does on the CPU (symmetrized when option%sym > 0, as
+   !> HODLR_construction does); without a GPU evaluator all of this rank's
+   !> leaves in one call of the application's block extraction (one round with
+   !> elem_extract=1, where Full_construction takes one a leaf); with
+   !> BPACK_CHECK=hodlr compared with the CPU
+   subroutine HODLR_gpu_construct_leaves(ho_bf1, option, stats, msh, ker, ptree)
+      implicit none
+      real(kind=8) :: tev
+      type(hobf), target::ho_bf1
+      type(Hoption)::option
+      type(Hstat)::stats
+      type(mesh)::msh
+      type(kernelquant)::ker
+      type(proctree)::ptree
+      type(matrixblock), pointer::blk
+      type(matrixblock)::ref
+      type(Hstat)::stats_chk
+      integer level_c, ii, nb, b, i, j
+      integer(c_int), allocatable :: mm(:), nn(:)
+      integer(c_int64_t), allocatable :: r0(:), c0(:)
+      type(c_ptr), allocatable :: ptrs(:)
+      integer(c_int) :: count
+      real(c_double) :: scale
+      real(kind=8) :: memory, err, errmax, t0, t1
+      DT::sym_value
+      type(intersect), allocatable :: submats(:)
+      integer passflag
+
+      level_c = ho_bf1%Maxlevel + 1
+      nb = 0
+      do ii = ho_bf1%levels(level_c)%Bidxs, ho_bf1%levels(level_c)%Bidxe
+         if (IOwnPgrp(ptree, ho_bf1%levels(level_c)%BP(ii)%pgno)) nb = nb + 1
+      enddo
+      if (nb == 0) return
+      t0 = MPI_Wtime()
+      allocate (mm(nb), nn(nb), r0(nb), c0(nb), ptrs(nb))
+      b = 0
+      do ii = ho_bf1%levels(level_c)%Bidxs, ho_bf1%levels(level_c)%Bidxe
+         if (.not. IOwnPgrp(ptree, ho_bf1%levels(level_c)%BP(ii)%pgno)) cycle
+         b = b + 1
+         blk => ho_bf1%levels(level_c)%BP(ii)%LL(1)%matrices_block(1)
+         allocate (blk%fullmat(blk%M, blk%N))
+         if (blk%row_group == blk%col_group) allocate (blk%ipiv(blk%M))
+         mm(b) = blk%M
+         nn(b) = blk%N
+         r0(b) = blk%headm - 1
+         c0(b) = blk%headn - 1
+         ptrs(b) = c_loc(blk%fullmat(1, 1))
+      enddo
+      scale = option%scale_factor
+      count = nb
+      tev = MPI_Wtime()
+      if (HODLR_gpu_entries_on_host(ho_bf1%gpu)) then
+         ! (the application's entries into the leaves, one call; scaled there, timed in Time_Entry)
+         allocate (submats(nb))
+         b = 0
+         do ii = ho_bf1%levels(level_c)%Bidxs, ho_bf1%levels(level_c)%Bidxe
+            if (.not. IOwnPgrp(ptree, ho_bf1%levels(level_c)%BP(ii)%pgno)) cycle
+            b = b + 1
+            blk => ho_bf1%levels(level_c)%BP(ii)%LL(1)%matrices_block(1)
+            submats(b)%nr = blk%M
+            submats(b)%nc = blk%N
+            allocate (submats(b)%rows(blk%M), submats(b)%cols(blk%N))
+            do i = 1, blk%M
+               submats(b)%rows(i) = blk%headm + i - 1
+            enddo
+            do j = 1, blk%N
+               submats(b)%cols(j) = blk%headn + j - 1
+            enddo
+            blk%fullmat = 0
+            submats(b)%dat => blk%fullmat
+         enddo
+         passflag = 0
+         call element_Zmn_blocklist_user(submats, nb, msh, option, ker, 0, passflag, ptree, stats)
+         do b = 1, nb
+            nullify (submats(b)%dat)
+            deallocate (submats(b)%rows, submats(b)%cols)
+         enddo
+         deallocate (submats)
+         t1 = MPI_Wtime()
+      else
+         call c_bpack_hodlr_gpu_eval_dense(ho_bf1%gpu, scale, count, r0, mm, c0, nn, ptrs)
+         t1 = MPI_Wtime()
+         stats%Time_Entry = stats%Time_Entry + t1 - tev  ! (the entries, evaluated on the device, on the host)
+      endif
+
+      errmax = 0
+      if (HODLR_gpu_check_level() > 0) call InitStat(stats_chk)
+      do ii = ho_bf1%levels(level_c)%Bidxs, ho_bf1%levels(level_c)%Bidxe
+         if (.not. IOwnPgrp(ptree, ho_bf1%levels(level_c)%BP(ii)%pgno)) cycle
+         blk => ho_bf1%levels(level_c)%BP(ii)%LL(1)%matrices_block(1)
+         if (HODLR_gpu_check_level() > 0) then
+            ref%M = blk%M
+            ref%N = blk%N
+            ref%headm = blk%headm
+            ref%headn = blk%headn
+            ref%row_group = blk%row_group
+            ref%col_group = blk%col_group
+            call Full_construction(ref, msh, ker, stats_chk, option, ptree, memory)
+            err = fnorm(ref%fullmat - blk%fullmat, blk%M, blk%N)/max(fnorm(ref%fullmat, blk%M, blk%N), tiny(err))
+            errmax = max(errmax, err)
+            deallocate (ref%fullmat)
+            if (allocated(ref%ipiv)) deallocate (ref%ipiv)
+         endif
+         if (option%sym > 0) then
+            call assert(blk%M == blk%N, 'a symmetric HODLR dense leaf must be square')
+            do j = 1, blk%N
+               do i = j + 1, blk%M
+                  sym_value = (blk%fullmat(i, j) + blk%fullmat(j, i))/2d0
+                  blk%fullmat(i, j) = sym_value
+                  blk%fullmat(j, i) = sym_value
+               enddo
+            enddo
+         endif
+         memory = SIZEOF(blk%fullmat)/1024.0d3
+         stats%Mem_Direct_for = stats%Mem_Direct_for + memory
+      enddo
+      if (HODLR_gpu_check_level() > 0 .and. ptree%MyID == Main_ID) then
+         write (*, '(A,I8,A,Es11.3)') ' HODLR GPU check (dense leaves):', nb, &
+            ' leaves, largest relative difference to the CPU', errmax
+      endif
+      if (ptree%MyID == Main_ID .and. option%verbosity >= 1) then
+         write (*, '(A,I8,A,F9.3,A)') ' HODLR GPU construction: ', nb, ' dense leaves in', t1 - t0, ' s'
+      endif
+      deallocate (mm, nn, r0, c0, ptrs)
+   end subroutine HODLR_gpu_construct_leaves
+
+   !> Before the matrix's first GPU work, and not in the construction time:
+   !> the kernels of the GPU factorization (once per process), the routines
+   !> and cuSOLVER handles of the GPU construction when it runs, and the
+   !> application's GPU evaluator when the construction uses it, so that their
+   !> first use (kernel loading, an NVRTC compile, CuPy compiling its
+   !> kernels, ...) is not paid in a level.  Collective (prints the largest
+   !> times over the ranks).
+   subroutine HODLR_gpu_warm_up(ho_bf1, option, ptree)
+      implicit none
+      type(hobf)::ho_bf1
+      type(Hoption)::option
+      type(proctree)::ptree
+      integer(c_int) :: construct, evaluate
+      real(c_double) :: seconds(2)
+      integer ierr
+
+      construct = 0
+      evaluate = 0
+      if (ho_bf1%Maxlevel >= 1) then
+         if (HODLR_gpu_construct_ok(ho_bf1, 1, option, ptree)) construct = 1  ! (the BACA levels)
+      endif
+      if (construct == 1 .or. HODLR_gpu_construct_ok(ho_bf1, ho_bf1%Maxlevel + 1, option, ptree)) evaluate = 1
+      call c_bpack_hodlr_gpu_warm_up(ho_bf1%gpu, construct, evaluate, seconds)
+      call MPI_ALLREDUCE(MPI_IN_PLACE, seconds, 2, MPI_DOUBLE_PRECISION, MPI_MAX, ptree%Comm, ierr)
+      if (ptree%MyID == Main_ID .and. option%verbosity >= 0 .and. seconds(1) + seconds(2) > 0) then
+         write (*, '(A,F6.2,A,F6.2,A)') ' HODLR GPU warm-up: kernels', seconds(1), ' s, evaluator', seconds(2), &
+            ' s (not in the construction time)'
+      endif
+   end subroutine HODLR_gpu_warm_up
+
+   !> BPACK_TRACE=phase, after the construction: the point tables the GPU
+   !> evaluator read (c_bpack_hodlr_gpu_point_stats; with a distributed64
+   !> matrix one per batch of evaluations, else the table of every point) and
+   !> the device heap's peak, min / mean / max over the ranks.  Collective.
+   subroutine HODLR_gpu_point_report(ho_bf1, option, ptree)
+      implicit none
+      type(hobf)::ho_bf1
+      type(Hoption)::option
+      type(proctree)::ptree
+      real(c_double) :: s(5), lo(5), hi(5), sm(5)
+      character(len=20), parameter :: names(5) = [character(len=20) :: 'tables', 'points', 'largest table MB', &
+                                                   'table s', 'device heap peak MB']
+      integer ierr, k
+
+      if (option%HODLR_use_gpu <= 0 .or. c_bpack_env_trace('phase'//c_null_char) == 0) return
+      s = 0
+      if (c_associated(ho_bf1%gpu)) call c_bpack_hodlr_gpu_point_stats(ho_bf1%gpu, s)
+      s(3) = s(3)/1d6
+      s(5) = s(5)/1d6
+      call MPI_ALLREDUCE(s, lo, 5, MPI_DOUBLE_PRECISION, MPI_MIN, ptree%Comm, ierr)
+      call MPI_ALLREDUCE(s, hi, 5, MPI_DOUBLE_PRECISION, MPI_MAX, ptree%Comm, ierr)
+      call MPI_ALLREDUCE(s, sm, 5, MPI_DOUBLE_PRECISION, MPI_SUM, ptree%Comm, ierr)
+      if (ptree%MyID == Main_ID) then
+         write (*, '(A,I0,A)', advance='no') ' [hodlr gpu points] construction (min / mean / max over ', &
+            ptree%nproc, ' ranks):'
+         do k = 1, 5
+            write (*, '(A,A,A,Es10.3,A,Es10.3,A,Es10.3)', advance='no') merge(' ', ';', k == 1), ' ', &
+               trim(names(k)), lo(k), ' /', sm(k)/ptree%nproc, ' /', hi(k)
+         enddo
+         write (*, *)
+      endif
+   end subroutine HODLR_gpu_point_report
+
+   !> BPACK_CHECK=kernel: the GPU evaluator's entries against the
+   !> application's (its CPU entry callback) on up to 32 x 32 entries of two
+   !> blocks: the first dense leaf of this rank with itself (the self terms),
+   !> and its rows with the last columns of the matrix (far); prints the
+   !> largest difference relative to each block's largest entry, over the
+   !> ranks.  Collective.
+   subroutine HODLR_gpu_check_kernel(ho_bf1, option, msh, ker, ptree)
+      implicit none
+      type(hobf), target::ho_bf1
+      type(Hoption)::option
+      type(mesh)::msh
+      type(kernelquant)::ker
+      type(proctree)::ptree
+      type(matrixblock), pointer::blk
+      type(matrixblock)::ref
+      type(Hstat)::stats_chk
+      integer level_c, ii, p, ierr
+      integer(c_int) :: mm(2), nn(2), count
+      integer(c_int64_t) :: r0(2), c0(2)
+      type(c_ptr) :: ptrs(2)
+      DT, allocatable, target :: self(:, :), far(:, :)
+      real(c_double) :: scale
+      real(kind=8) :: memory, rel(2)
+
+      rel = 0
+      mm = 0
+      nn = 0
+      blk => null()
+      level_c = ho_bf1%Maxlevel + 1
+      do ii = ho_bf1%levels(level_c)%Bidxs, ho_bf1%levels(level_c)%Bidxe
+         if (IOwnPgrp(ptree, ho_bf1%levels(level_c)%BP(ii)%pgno)) then
+            blk => ho_bf1%levels(level_c)%BP(ii)%LL(1)%matrices_block(1)
+            exit
+         endif
+      enddo
+      if (associated(blk)) then
+         mm = min(blk%M, 32)
+         nn(1) = min(blk%N, 32)
+         nn(2) = min(msh%Nunk, 32)
+         r0 = blk%headm - 1
+         c0(1) = blk%headn - 1
+         c0(2) = msh%Nunk - nn(2)
+         allocate (self(mm(1), nn(1)), far(mm(2), nn(2)))
+         ptrs(1) = c_loc(self(1, 1))
+         ptrs(2) = c_loc(far(1, 1))
+         scale = option%scale_factor
+         count = 2
+         call c_bpack_hodlr_gpu_eval_dense(ho_bf1%gpu, scale, count, r0, mm, c0, nn, ptrs)
+         call InitStat(stats_chk)
+         do p = 1, 2
+            ref%M = mm(p)
+            ref%N = nn(p)
+            ref%headm = int(r0(p)) + 1
+            ref%headn = int(c0(p)) + 1
+            ref%row_group = blk%row_group
+            ref%col_group = blk%col_group
+            if (p == 2) ref%col_group = -1
+            call Full_construction(ref, msh, ker, stats_chk, option, ptree, memory)
+            if (p == 1) then
+               rel(p) = maxval(abs(ref%fullmat - self))
+            else
+               rel(p) = maxval(abs(ref%fullmat - far))
+            endif
+            rel(p) = rel(p)/max(maxval(abs(ref%fullmat)), tiny(rel(p)))
+            deallocate (ref%fullmat)
+            if (allocated(ref%ipiv)) deallocate (ref%ipiv)
+         enddo
+         deallocate (self, far)
+      endif
+      call MPI_ALLREDUCE(MPI_IN_PLACE, rel, 2, MPI_DOUBLE_PRECISION, MPI_MAX, ptree%Comm, ierr)
+      if (ptree%MyID == Main_ID) then
+         write (*, '(A,Es10.2,A,I0,A,I0,A,Es10.2,A,I0,A,I0,A)') &
+            ' HODLR GPU kernel check: max |K_gpu - K_host| / max |K_host|: self', rel(1), &
+            ' (', mm(1), 'x', nn(1), '), far', rel(2), ' (', mm(2), 'x', nn(2), ')'
+      endif
+   end subroutine HODLR_gpu_check_kernel
+
+   !> BPACK_CHECK=hodlr: rebuild the blocks of level level_c on the CPU
+   !> (BP_compress_entry, from the random numbers the GPU run drew) and print
+   !> the largest relative difference of U V^T and the rank differences;
+   !> the GPU blocks stay.
+   subroutine HODLR_gpu_check_construct_level(ho_bf1, level_c, option, msh, ker, ptree, flop_gpu)
+      implicit none
+      type(hobf), target::ho_bf1
+      integer level_c
+      type(Hoption)::option
+      type(mesh)::msh
+      type(kernelquant)::ker
+      type(proctree)::ptree
+      real(kind=8) :: flop_gpu  ! (this rank's flops of the GPU construction of the level)
+      real(kind=8) :: flop_cpu
+      type(matrixblock), pointer::blk
+      type(Hstat)::stats_chk
+      DT, pointer :: ug(:, :), vg(:, :)
+      integer ii, kg, kc, nb, ndiff, maxdk, sumg, sumc, ierr
+      real(kind=8) :: rtemp, err, errmax
+
+      call InitStat(stats_chk)
+      allocate (stats_chk%rankmax_of_level(0:ho_bf1%Maxlevel))
+      stats_chk%rankmax_of_level = 0
+      nb = 0
+      ndiff = 0
+      maxdk = 0
+      sumg = 0
+      sumc = 0
+      errmax = 0
+      do ii = ho_bf1%levels(level_c)%Bidxs*2 - 1, ho_bf1%levels(level_c)%Bidxe*2
+         if (option%sym > 0 .and. mod(ii, 2) == 1) cycle
+         if (.not. IOwnPgrp(ptree, ho_bf1%levels(level_c)%BP(ii)%pgno)) cycle
+         nb = nb + 1
+         blk => ho_bf1%levels(level_c)%BP(ii)%LL(1)%matrices_block(1)
+         ug => blk%ButterflyU%blocks(1)%matrix
+         vg => blk%ButterflyV%blocks(1)%matrix
+         kg = blk%rankmax
+         nullify (blk%ButterflyU%blocks(1)%matrix, blk%ButterflyV%blocks(1)%matrix)
+         deallocate (blk%ButterflyU%blocks, blk%ButterflyV%blocks)
+         call BP_compress_entry(ho_bf1%levels(level_c)%BP(ii), option, rtemp, stats_chk, msh, ker, ptree)
+         kc = blk%rankmax
+         err = HODLR_gpu_lr_diff_dist(ug, vg, blk%ButterflyU%blocks(1)%matrix, blk%ButterflyV%blocks(1)%matrix, &
+                                      blk, kg, kc, ptree)
+         errmax = max(errmax, err)
+         if (ptree%MyID == ptree%pgrp(blk%pgno)%head) then  ! (a shared block counts once)
+            if (kc /= kg) ndiff = ndiff + 1
+            maxdk = max(maxdk, abs(kc - kg))
+            sumg = sumg + kg
+            sumc = sumc + kc
+         else
+            nb = nb - 1
+         endif
+         deallocate (blk%ButterflyU%blocks(1)%matrix, blk%ButterflyV%blocks(1)%matrix)
+         blk%ButterflyU%blocks(1)%matrix => ug
+         blk%ButterflyV%blocks(1)%matrix => vg
+         blk%rankmax = kg
+         blk%rankmin = kg
+         ho_bf1%levels(level_c)%BP(ii)%LL(1)%rankmax = kg
+      enddo
+      ! (the entries through the host: every rank's rounds of the rebuild done before the reductions)
+      if (HODLR_gpu_entries_on_host(ho_bf1%gpu)) &
+         call HODLR_entry_rounds_end(option, msh, ker, ptree, stats_chk, .true.)
+      call MPI_ALLREDUCE(MPI_IN_PLACE, errmax, 1, MPI_DOUBLE_PRECISION, MPI_MAX, ptree%Comm, ierr)
+      call MPI_ALLREDUCE(MPI_IN_PLACE, maxdk, 1, MPI_INTEGER, MPI_MAX, ptree%Comm, ierr)
+      call MPI_ALLREDUCE(MPI_IN_PLACE, nb, 1, MPI_INTEGER, MPI_SUM, ptree%Comm, ierr)
+      call MPI_ALLREDUCE(MPI_IN_PLACE, ndiff, 1, MPI_INTEGER, MPI_SUM, ptree%Comm, ierr)
+      call MPI_ALLREDUCE(MPI_IN_PLACE, sumg, 1, MPI_INTEGER, MPI_SUM, ptree%Comm, ierr)
+      call MPI_ALLREDUCE(MPI_IN_PLACE, sumc, 1, MPI_INTEGER, MPI_SUM, ptree%Comm, ierr)
+      flop_cpu = stats_chk%Flop_Fill
+      call MPI_ALLREDUCE(MPI_IN_PLACE, flop_cpu, 1, MPI_DOUBLE_PRECISION, MPI_SUM, ptree%Comm, ierr)
+      call MPI_ALLREDUCE(MPI_IN_PLACE, flop_gpu, 1, MPI_DOUBLE_PRECISION, MPI_SUM, ptree%Comm, ierr)
+      if (ptree%MyID == Main_ID) then
+         write (*, '(A,I3,A,I6,A,Es11.3,A,I6,A,I4,A,I8,A,I8,A,Es11.3,A,Es11.3)') ' HODLR GPU check (construction) level', &
+            level_c, ':', nb, ' blocks, largest relative difference of U V^T to the CPU', errmax, '; ranks differ in', &
+            ndiff, ' blocks, by up to', maxdk, '; rank sums GPU', sumg, ' CPU', sumc, '; flops GPU', flop_gpu, ' CPU', flop_cpu
+      endif
+      deallocate (stats_chk%rankmax_of_level)
+   end subroutine HODLR_gpu_check_construct_level
+
 
    ! Expose A12=A21^T without duplicating A21=U1*V0^T.  The transpose view
    ! stays on the A21 block row and swaps both the factors and their 1D
@@ -3013,7 +5328,7 @@ contains
          bplus%LL(ll)%rankmax = 0
          statflag = 0
          if (ll == 1 .or. option%bp_cnt_lr == 1) statflag = 1  !!! only record the rank of the top-layer butterfly in a bplus
-         do bb = 1, bplus%LL(ll)%Nbound
+         do bb = 1, BP_nblk(bplus%LL(ll))
             if (IOwnPgrp(ptree, bplus%LL(ll)%matrices_block(bb)%pgno)) then
                if (bplus%LL(ll)%matrices_block(bb)%style == 1) then
                   call Full_construction(bplus%LL(ll)%matrices_block(bb), msh, ker, stats, option, ptree, rtemp)
@@ -3024,8 +5339,9 @@ contains
                   level_BP = bplus%level
 
                   bplus%LL(ll)%matrices_block(bb)%level_half = BF_Switchlevel(bplus%LL(ll)%matrices_block(bb)%level_butterfly, option%pat_comp)
-                  levelm = bplus%LL(ll)%matrices_block(bb)%level_half
+                  levelm = floor_safe(dble(level_butterfly)/2d0) ! boundary_map of layer ll+1 is indexed by the groups at the middle level, whatever pat_comp is
                   groupm_start = bplus%LL(ll)%matrices_block(1)%row_group*2**levelm
+                  if (bplus%LL(ll)%Nbound_loc >= 0) groupm_start = bplus%LL(ll)%groupm_start*2**levelm ! matrices_block(1) is not the first block of the layer when only local blocks are kept
                   Nboundall = 0
                   Ninadmissible = 0
                   if (allocated(bplus%LL(ll + 1)%boundary_map)) then
@@ -3721,7 +6037,7 @@ contains
                   level_BP = bplus%level
 
                   bplus%LL(ll)%matrices_block(bb)%level_half = BF_Switchlevel(bplus%LL(ll)%matrices_block(bb)%level_butterfly, option%pat_comp)
-                  levelm = bplus%LL(ll)%matrices_block(bb)%level_half
+                  levelm = floor_safe(dble(level_butterfly)/2d0) ! boundary_map of layer ll+1 is indexed by the groups at the middle level, whatever pat_comp is
                   groupm_start = bplus%LL(ll)%matrices_block(1)%row_group*2**levelm
                   Nboundall = 0
                   Ninadmissible = 0
@@ -3824,6 +6140,7 @@ contains
       integer::Npmap, pmaps(Npmap, 3), flag2D
       type(iarray)::lst
       type(matrixblock), pointer::blocks_o
+      logical, allocatable::done(:)
 
       stats%Flop_Tmp = 0d0
 
@@ -3932,10 +6249,6 @@ contains
       enddo
 #endif
 
-#ifdef HAVE_TASKLOOP
-      !$omp parallel
-      !$omp single
-#endif
       ! construct intersections for each block from the block's lists
       cur => lstblk%head
       do ii = 1, lstblk%num_nods ! loop all blocks
@@ -3992,21 +6305,55 @@ contains
                call LogMemory(stats, SIZEOF(blocks%inters(nn)%dat_loc)/1024.0d3)
             enddo
 
-            ! extract entries on an array of intersections for each block
-
-            if (blocks%style == 1) then
-               call Full_block_extraction(blocks, inters, ptree, msh, stats, option)
-            else
-               if (blocks%level_butterfly == 0) then
-                  call LR_block_extraction(blocks, inters, ptree, msh, stats)
-               else
-                  call BF_block_extraction(blocks, inters, ptree, msh, stats)
-               endif
-            endif
-
             ! finalize the lists of lists of rows and columns for each block because they have been transferred to intersections
             call list_finalizer(blocks%lstr)
             call list_finalizer(blocks%lstc)
+         end select
+         cur => cur%next
+      enddo
+
+      ! a butterfly on several ranks: this rank's rows on the device when it
+      ! can (BF_block_extraction_gpu), outside the task region since it
+      ! threads its own planning; collective over the block's group, as
+      ! BF_block_extraction is
+      allocate (done(max(lstblk%num_nods, 1)))
+      done = .false.
+      cur => lstblk%head
+      do ii = 1, lstblk%num_nods
+         select type (ptr=>cur%item)
+         type is (block_ptr)
+            blocks => ptr%ptr
+            if (blocks%style /= 1 .and. blocks%level_butterfly > 0 .and. ptree%pgrp(blocks%pgno)%nproc > 1) then
+               if (BF_gpu_extract_ok(blocks, option)) then
+                  call BF_block_extraction_gpu(blocks, inters, ptree, msh, stats, info)
+                  done(ii) = info == 0
+               endif
+            endif
+         end select
+         cur => cur%next
+      enddo
+
+#ifdef HAVE_TASKLOOP
+      !$omp parallel
+      !$omp single
+#endif
+      ! extract entries on an array of intersections for each block
+      cur => lstblk%head
+      do ii = 1, lstblk%num_nods
+         select type (ptr=>cur%item)
+         type is (block_ptr)
+            blocks => ptr%ptr
+            if (.not. done(ii)) then
+               if (blocks%style == 1) then
+                  call Full_block_extraction(blocks, inters, ptree, msh, stats, option)
+               else
+                  if (blocks%level_butterfly == 0) then
+                     call LR_block_extraction(blocks, inters, ptree, msh, stats)
+                  else
+                     call BF_block_extraction(blocks, inters, ptree, msh, stats)
+                  endif
+               endif
+            endif
          end select
          cur => cur%next
       enddo
@@ -4014,6 +6361,7 @@ contains
       !$omp end single
       !$omp end parallel
 #endif
+      deallocate (done)
       n3 = MPI_Wtime()
       stats%Time_Entry_BF = stats%Time_Entry_BF + n3-n2
 
@@ -4086,6 +6434,212 @@ contains
       ! endif
 
    end subroutine BF_ExtractElement
+
+   !>**** BF_block_extraction on the device (c_bf_gpu_extract_dist,
+   !> GPU_BACKEND/bf_gpu/bf_extract.hpp): this rank's rows of every
+   !> intersection of a butterfly on a process group, into
+   !> blocks%inters(:)%dat_loc, for BF_ExtractElement's redistribution.  Each
+   !> row and column goes by its leaf and its place in it, each leaf by the
+   !> rank holding it (GetBlockPID; -1 for one several ranks share).
+   !> Collective over the block's group.  info 1: the device declined, on
+   !> every rank together, and dat_loc is as it was.
+   subroutine BF_block_extraction_gpu(blocks, inters, ptree, msh, stats, info)
+      implicit none
+      type(matrixblock), target::blocks
+      type(intersect)::inters(:)
+      type(proctree), target::ptree
+      type(mesh)::msh
+      type(Hstat)::stats
+      integer::info
+      integer::ninter, L, nn, nng, ii, jj, g, ir, ic, il, a, pgno_sub, nrow, ncol, nlocal, idx
+      integer(kind=8)::nout, at
+      integer, allocatable::nr(:), nc(:), row_leaf(:), row_pos(:), col_leaf(:), col_pos(:), nloc(:), local(:)
+      integer, allocatable::row_owner(:), col_owner(:)
+      DT, allocatable, target::out(:)
+      real(kind=8)::flops
+
+      info = 1
+      ninter = size(blocks%inters, 1)
+      L = blocks%level_butterfly
+      allocate (nr(max(ninter, 1)), nc(max(ninter, 1)), nloc(max(ninter, 1)))
+      nrow = 0
+      ncol = 0
+      nlocal = 0
+      nout = 0
+      do nn = 1, ninter
+         nr(nn) = blocks%inters(nn)%nr
+         nc(nn) = blocks%inters(nn)%nc
+         nloc(nn) = blocks%inters(nn)%nr_loc
+         nrow = nrow + nr(nn)
+         ncol = ncol + nc(nn)
+         nlocal = nlocal + nloc(nn)
+         nout = nout + int(nloc(nn), 8)*nc(nn)
+      enddo
+      allocate (row_leaf(max(nrow, 1)), row_pos(max(nrow, 1)), col_leaf(max(ncol, 1)), col_pos(max(ncol, 1)))
+      allocate (local(max(nlocal, 1)))
+      ir = 0
+      ic = 0
+      il = 0
+      do nn = 1, ninter
+         nng = blocks%inters(nn)%idx
+         do ii = 1, nr(nn)
+            ir = ir + 1
+            idx = inters(nng)%rows(blocks%inters(nn)%rows(ii))
+            g = findgroup(idx, msh, L, blocks%row_group)
+            row_leaf(ir) = g - blocks%row_group*2**L
+            row_pos(ir) = idx - msh%basis_group(g)%head
+         enddo
+         do jj = 1, nc(nn)
+            ic = ic + 1
+            idx = inters(nng)%cols(blocks%inters(nn)%cols(jj))
+            g = findgroup(idx, msh, L, blocks%col_group)
+            col_leaf(ic) = g - blocks%col_group*2**L
+            col_pos(ic) = idx - msh%basis_group(g)%head
+         enddo
+         do ii = 1, nloc(nn)
+            il = il + 1
+            local(il) = blocks%inters(nn)%rows_loc(ii) - 1
+         enddo
+      enddo
+      allocate (row_owner(2**L), col_owner(2**L))
+      do a = 1, 2**L
+         row_owner(a) = -1
+         call GetBlockPID(ptree, blocks%pgno, L + 1, L, a, 1, 'C', pgno_sub)
+         if (pgno_sub > 0) then
+            if (ptree%pgrp(pgno_sub)%nproc == 1) row_owner(a) = ptree%pgrp(pgno_sub)%head - ptree%pgrp(blocks%pgno)%head
+         endif
+         col_owner(a) = -1
+         call GetBlockPID(ptree, blocks%pgno, 0, L, 1, a, 'R', pgno_sub)
+         if (pgno_sub > 0) then
+            if (ptree%pgrp(pgno_sub)%nproc == 1) col_owner(a) = ptree%pgrp(pgno_sub)%head - ptree%pgrp(blocks%pgno)%head
+         endif
+      enddo
+      allocate (out(max(nout, 1_8)))
+      call c_bf_gpu_extract_dist(c_loc(blocks), c_loc(ptree), ninter, nr, nc, row_leaf, row_pos, col_leaf, col_pos, &
+                                 nloc, local, row_owner, col_owner, c_loc(out), flops, info)
+      if (info == 0) then
+         at = 0
+         do nn = 1, ninter
+            if (nloc(nn) > 0 .and. nc(nn) > 0) then
+               blocks%inters(nn)%dat_loc = reshape(out(at + 1:at + int(nloc(nn), 8)*nc(nn)), [nloc(nn), nc(nn)])
+            endif
+            at = at + int(nloc(nn), 8)*nc(nn)
+         enddo
+         stats%Flop_Tmp = stats%Flop_Tmp + flops
+      endif
+      deallocate (nr, nc, nloc, row_leaf, row_pos, col_leaf, col_pos, local, row_owner, col_owner, out)
+
+   end subroutine BF_block_extraction_gpu
+
+   !>**** C_BF_ExtractElement for a butterfly on several ranks whose every
+   !> intersection goes whole to one rank (1 x 1 grids), on the device: this
+   !> rank's rows of each intersection computed there (c_bf_gpu_extract_dist)
+   !> and sent straight to the intersection's owner, who places them in its
+   !> alldat_loc (c_bf_route_owned_rows) - not through BF_ExtractElement's
+   !> lists, intersections and redistribution, whose packing loops were most
+   !> of a STRUMPACK distributed front's Schur entries (Poisson 400^3, 64
+   !> ranks: 1.7 of 3.0 s a rank in a two-rank front).  allrows: the mesh's
+   !> rows (1..M), allcols its columns (M+1..M+N), pgidx 1-based.  Collective
+   !> over the block's group; info 1: the device declined, on every rank
+   !> together, and nothing was written.
+   subroutine BF_extract_owned_gpu(blocks, ptree, msh, stats, Ninter, allrows, allcols, rowidx, colidx, pgidx, &
+                                   Npmap, pmaps, alldat_loc, info)
+      implicit none
+      type(matrixblock), target::blocks
+      type(proctree), target::ptree
+      type(mesh)::msh
+      type(Hstat)::stats
+      integer::Ninter, Npmap, info
+      integer::allrows(:), allcols(:), rowidx(:), colidx(:), pgidx(:), pmaps(Npmap, 3)
+      DT, target::alldat_loc(:)
+      interface
+         subroutine c_bf_route_owned_rows(comm, ninter, nr, nc, nloc, local, owner, out, alldat) &
+            bind(c, name="c_bf_route_owned_rows")
+            import :: c_int, c_ptr
+            integer(c_int) :: comm, ninter
+            integer(c_int) :: nr(*), nc(*), nloc(*), local(*), owner(*)
+            type(c_ptr), value :: out, alldat
+         end subroutine c_bf_route_owned_rows
+      end interface
+      integer::L, nn, ii, jj, g, ir, ic, il, a, pp, head, tail, pgno_sub, idx, nrow, ncol, nlocal
+      integer(kind=8)::nout
+      integer, allocatable::nr(:), nc(:), row_leaf(:), row_pos(:), col_leaf(:), col_pos(:), nloc(:), local(:)
+      integer, allocatable::owner(:), row_owner(:), col_owner(:)
+      DT, allocatable, target::out(:)
+      real(kind=8)::flops
+      type(c_ptr)::pdat
+
+      info = 1
+      L = blocks%level_butterfly
+      pp = ptree%myid - ptree%pgrp(blocks%pgno)%head + 1
+      head = blocks%M_p(pp, 1) + blocks%headm - 1
+      tail = blocks%M_p(pp, 2) + blocks%headm - 1
+      nrow = sum(rowidx(1:Ninter))
+      ncol = sum(colidx(1:Ninter))
+      allocate (nr(max(Ninter, 1)), nc(max(Ninter, 1)), nloc(max(Ninter, 1)), owner(max(Ninter, 1)))
+      allocate (row_leaf(max(nrow, 1)), row_pos(max(nrow, 1)), col_leaf(max(ncol, 1)), col_pos(max(ncol, 1)))
+      nlocal = 0
+      do ir = 1, nrow
+         if (allrows(ir) >= head .and. allrows(ir) <= tail) nlocal = nlocal + 1
+      enddo
+      allocate (local(max(nlocal, 1)))
+      ! each row's and column's leaf and place in it, this rank's rows (as
+      ! BF_block_extraction_gpu takes them), and each intersection's owner
+      ir = 0
+      ic = 0
+      il = 0
+      nout = 0
+      do nn = 1, Ninter
+         nr(nn) = rowidx(nn)
+         nc(nn) = colidx(nn)
+         owner(nn) = pmaps(pgidx(nn), 3) - ptree%pgrp(blocks%pgno)%head
+         nloc(nn) = 0
+         do ii = 1, nr(nn)
+            ir = ir + 1
+            idx = allrows(ir)
+            g = findgroup(idx, msh, L, blocks%row_group)
+            row_leaf(ir) = g - blocks%row_group*2**L
+            row_pos(ir) = idx - msh%basis_group(g)%head
+            if (idx >= head .and. idx <= tail) then
+               il = il + 1
+               nloc(nn) = nloc(nn) + 1
+               local(il) = ii - 1
+            endif
+         enddo
+         do jj = 1, nc(nn)
+            ic = ic + 1
+            idx = allcols(ic)
+            g = findgroup(idx, msh, L, blocks%col_group)
+            col_leaf(ic) = g - blocks%col_group*2**L
+            col_pos(ic) = idx - msh%basis_group(g)%head
+         enddo
+         nout = nout + int(nloc(nn), 8)*nc(nn)
+      enddo
+      allocate (row_owner(2**L), col_owner(2**L))
+      do a = 1, 2**L
+         row_owner(a) = -1
+         call GetBlockPID(ptree, blocks%pgno, L + 1, L, a, 1, 'C', pgno_sub)
+         if (pgno_sub > 0) then
+            if (ptree%pgrp(pgno_sub)%nproc == 1) row_owner(a) = ptree%pgrp(pgno_sub)%head - ptree%pgrp(blocks%pgno)%head
+         endif
+         col_owner(a) = -1
+         call GetBlockPID(ptree, blocks%pgno, 0, L, 1, a, 'R', pgno_sub)
+         if (pgno_sub > 0) then
+            if (ptree%pgrp(pgno_sub)%nproc == 1) col_owner(a) = ptree%pgrp(pgno_sub)%head - ptree%pgrp(blocks%pgno)%head
+         endif
+      enddo
+      allocate (out(max(nout, 1_8)))
+      call c_bf_gpu_extract_dist(c_loc(blocks), c_loc(ptree), Ninter, nr, nc, row_leaf, row_pos, col_leaf, col_pos, &
+                                 nloc, local, row_owner, col_owner, c_loc(out), flops, info)
+      if (info == 0) then
+         stats%Flop_Tmp = stats%Flop_Tmp + flops
+         pdat = c_null_ptr
+         if (size(alldat_loc) > 0) pdat = c_loc(alldat_loc(1))
+         call c_bf_route_owned_rows(ptree%pgrp(blocks%pgno)%Comm, Ninter, nr, nc, nloc, local, owner, c_loc(out), pdat)
+      endif
+      deallocate (nr, nc, nloc, owner, row_leaf, row_pos, col_leaf, col_pos, local, row_owner, col_owner, out)
+
+   end subroutine BF_extract_owned_gpu
 
 
 !!!!!!! extract a list of intersections from a blockplus
@@ -4204,7 +6758,7 @@ contains
                case (HMAT,BLR)
                   call Hmat_MapIntersec2Block_Loc(blocks_o, option, stats, msh, ptree, inters, nn, ptrr, ptrc, lstblk)
                case (HSS)
-                  call BP_MapIntersec2Block(BP_o, option, stats, msh, ptree, inters, nn, ptrr, ptrc, lstblk, 1, BP_o%LL(1)%Nbound)
+                  call BP_MapIntersec2Block(BP_o, option, stats, msh, ptree, inters, nn, ptrr, ptrc, lstblk, 1, BP_nblk(BP_o%LL(1)))
                end select
 
             end select
@@ -4435,6 +6989,7 @@ contains
       DT,target::alldat_loc(:)
       integer::colidx(Ninter), rowidx(Ninter), pgidx(Ninter)
       integer::Npmap, pmaps(Npmap, 3), flag2D
+      logical gpu_ext
       type(iarray)::lst
 
       stats%Flop_Tmp = 0d0
@@ -4496,6 +7051,11 @@ contains
 
       if(ntot_loc>0)alldat_loc(1:ntot_loc)=0
 
+      ! (a HODLR built on the GPU whose host copies of the factors are unfilled, HODLR_gpu_defer_host: the products
+      ! on the GPUs that hold the factors, HODLR_gpu_extract_blocks, for 1 x 1 and 2D grids alike)
+      gpu_ext = .false.
+      if (option%format == HODLR) gpu_ext = bmat%ho_bf%gpu_host_stale
+
       n1 = MPI_Wtime()
 
       curr => lstr%head
@@ -4509,12 +7069,13 @@ contains
             type is (iarray)
                select case (option%format)
                case (HODLR)
-                  call HODLR_MapIntersec2Block(bmat%ho_bf, option, stats, msh, ptree, inters, nn, ptrr, ptrc, lstblk, 1, 1, 0)
+                  call HODLR_MapIntersec2Block(bmat%ho_bf, option, stats, msh, ptree, inters, nn, ptrr, ptrc, lstblk, 1, 1, 0, &
+                                               members=gpu_ext)
                case (HMAT,BLR)
                   num_blocks = 2**msh%Dist_level
                   call Hmat_MapIntersec2Block(bmat%h_mat, option, stats, msh, ptree, inters, nn, ptrr, ptrc, lstblk, num_blocks)
                case (HSS)
-                  call BP_MapIntersec2Block(bmat%hss_bf%BP, option, stats, msh, ptree, inters, nn, ptrr, ptrc, lstblk, 1, bmat%hss_bf%BP%LL(1)%Nbound)
+                  call BP_MapIntersec2Block(bmat%hss_bf%BP, option, stats, msh, ptree, inters, nn, ptrr, ptrc, lstblk, 1, BP_nblk(bmat%hss_bf%BP%LL(1)))
                end select
             end select
          end select
@@ -4523,160 +7084,186 @@ contains
       enddo
 
       call MergeSort(lstblk%head, node_score_block_ptr_row)
+      if (gpu_ext) then
+         call HODLR_gpu_extract_blocks(bmat%ho_bf, lstblk, inters, Npmap, pmaps, option, stats, ptree)
+         n2 = MPI_Wtime()
+         stats%Time_Entry_BF = stats%Time_Entry_BF + n2 - n1
+         ! (the blocks' lists of rows and columns)
+         cur => lstblk%head
+         do ii = 1, lstblk%num_nods
+            select type (ptr=>cur%item)
+            type is (block_ptr)
+               call list_finalizer(ptr%ptr%lstr)
+               call list_finalizer(ptr%ptr%lstc)
+            end select
+            cur => cur%next
+         enddo
+      else
+         ! (a HODLR built on the GPU whose host copies of the factors are unfilled, HODLR_gpu_defer_host: the rows
+         ! read below, from the GPUs, into each block's gpu_u and gpu_v)
+         if (option%format == HODLR) then
+            if (bmat%ho_bf%gpu_host_stale) call HODLR_gpu_fill_rows(bmat%ho_bf, lstblk, inters, option, ptree)
+         endif
 
-      n2 = MPI_Wtime()
-      stats%Time_Entry_Traverse = stats%Time_Entry_Traverse + n2-n1
+         n2 = MPI_Wtime()
+         stats%Time_Entry_Traverse = stats%Time_Entry_Traverse + n2-n1
 
 #if 0
-      write (*, *) lstblk%num_nods
-      cur => lstblk%head
-      do ii = 1, lstblk%num_nods
-         select type (ptr=>cur%item)
-         type is (block_ptr)
-            curr => ptr%ptr%lstr%head
-            curc => ptr%ptr%lstc%head
-            do nn = 1, ptr%ptr%lstr%num_nods
-               ptrr=>curr%item
-               select type (ptrr)
-               type is (iarray)
-                  ptrc=>curc%item
-                  select type (ptrc)
+         write (*, *) lstblk%num_nods
+         cur => lstblk%head
+         do ii = 1, lstblk%num_nods
+            select type (ptr=>cur%item)
+            type is (block_ptr)
+               curr => ptr%ptr%lstr%head
+               curc => ptr%ptr%lstc%head
+               do nn = 1, ptr%ptr%lstr%num_nods
+                  ptrr=>curr%item
+                  select type (ptrr)
                   type is (iarray)
-                     write (*, *) ptree%MyID, ptr%ptr%row_group, ptr%ptr%col_group, nn, ptrr%num_nods*ptrc%num_nods
+                     ptrc=>curc%item
+                     select type (ptrc)
+                     type is (iarray)
+                        write (*, *) ptree%MyID, ptr%ptr%row_group, ptr%ptr%col_group, nn, ptrr%num_nods*ptrc%num_nods
+                     end select
                   end select
-               end select
-               curr => curr%next
-               curc => curc%next
-            enddo
-         end select
-         cur => cur%next
-      enddo
+                  curr => curr%next
+                  curc => curc%next
+               enddo
+            end select
+            cur => cur%next
+         enddo
 #endif
 
 #ifdef HAVE_TASKLOOP
-      !$omp parallel
-      !$omp single
+         !$omp parallel
+         !$omp single
 #endif
-      ! construct intersections for each block from the block's lists
-      cur => lstblk%head
-      do ii = 1, lstblk%num_nods ! loop all blocks
-         select type (ptr=>cur%item)
-         type is (block_ptr)
-            blocks => ptr%ptr
-            pp = ptree%myid - ptree%pgrp(blocks%pgno)%head + 1
-            head = blocks%M_p(pp, 1) + blocks%headm - 1
-            tail = blocks%M_p(pp, 2) + blocks%headm - 1
+         ! construct intersections for each block from the block's lists
+         cur => lstblk%head
+         do ii = 1, lstblk%num_nods ! loop all blocks
+            select type (ptr=>cur%item)
+            type is (block_ptr)
+               blocks => ptr%ptr
+               pp = ptree%myid - ptree%pgrp(blocks%pgno)%head + 1
+               head = blocks%M_p(pp, 1) + blocks%headm - 1
+               tail = blocks%M_p(pp, 2) + blocks%headm - 1
 
-            curr => blocks%lstr%head
-            curc => blocks%lstc%head
-            allocate (blocks%inters(blocks%lstr%num_nods))
-            do nn = 1, blocks%lstr%num_nods ! loop all lists of list of rows and columns
-               ptrr=>curr%item
-               select type (ptrr)
-               type is (iarray)
-                  ptrc=>curc%item
-                  select type (ptrc)
+               curr => blocks%lstr%head
+               curc => blocks%lstc%head
+               allocate (blocks%inters(blocks%lstr%num_nods))
+               do nn = 1, blocks%lstr%num_nods ! loop all lists of list of rows and columns
+                  ptrr=>curr%item
+                  select type (ptrr)
                   type is (iarray)
-                     blocks%inters(nn)%nr = ptrr%num_nods
-                     allocate (blocks%inters(nn)%rows(ptrr%num_nods))
-                     blocks%inters(nn)%rows = ptrr%dat
-                     blocks%inters(nn)%nc = ptrc%num_nods
-                     allocate (blocks%inters(nn)%cols(ptrc%num_nods))
-                     blocks%inters(nn)%cols = ptrc%dat
-                     blocks%inters(nn)%idx = ptrr%idx
+                     ptrc=>curc%item
+                     select type (ptrc)
+                     type is (iarray)
+                        blocks%inters(nn)%nr = ptrr%num_nods
+                        allocate (blocks%inters(nn)%rows(ptrr%num_nods))
+                        blocks%inters(nn)%rows = ptrr%dat
+                        blocks%inters(nn)%nc = ptrc%num_nods
+                        allocate (blocks%inters(nn)%cols(ptrc%num_nods))
+                        blocks%inters(nn)%cols = ptrc%dat
+                        blocks%inters(nn)%idx = ptrr%idx
+                     end select
                   end select
-               end select
-               curr => curr%next
-               curc => curc%next
+                  curr => curr%next
+                  curc => curc%next
 
-               blocks%inters(nn)%nr_loc = 0
-               do jj = 1, blocks%inters(nn)%nr
-                  idx = blocks%inters(nn)%rows(jj)
-                  if (inters(blocks%inters(nn)%idx)%rows(idx) >= head .and. inters(blocks%inters(nn)%idx)%rows(idx) <= tail) then
-                     blocks%inters(nn)%nr_loc = blocks%inters(nn)%nr_loc + 1
-                  endif
+                  blocks%inters(nn)%nr_loc = 0
+                  do jj = 1, blocks%inters(nn)%nr
+                     idx = blocks%inters(nn)%rows(jj)
+                     if (inters(blocks%inters(nn)%idx)%rows(idx) >= head .and. inters(blocks%inters(nn)%idx)%rows(idx) <= tail) then
+                        blocks%inters(nn)%nr_loc = blocks%inters(nn)%nr_loc + 1
+                     endif
+                  enddo
+                  allocate (blocks%inters(nn)%rows_loc(blocks%inters(nn)%nr_loc))
+                  allocate (blocks%inters(nn)%glo2loc(blocks%inters(nn)%nr))
+                  blocks%inters(nn)%glo2loc = -1
+                  blocks%inters(nn)%nr_loc = 0
+                  do jj = 1, blocks%inters(nn)%nr
+                     idx = blocks%inters(nn)%rows(jj)
+                     ! write(*,*)inters(blocks%inters(nn)%idx)%rows(idx),head,tail
+                     if (inters(blocks%inters(nn)%idx)%rows(idx) >= head .and. inters(blocks%inters(nn)%idx)%rows(idx) <= tail) then
+                        blocks%inters(nn)%nr_loc = blocks%inters(nn)%nr_loc + 1
+                        blocks%inters(nn)%rows_loc(blocks%inters(nn)%nr_loc) = jj ! rows_loc stores indices in rows
+                        blocks%inters(nn)%glo2loc(jj) = blocks%inters(nn)%nr_loc
+                     endif
+                  enddo
+                  allocate (blocks%inters(nn)%dat_loc(blocks%inters(nn)%nr_loc, blocks%inters(nn)%nc))
+                  call LogMemory(stats, SIZEOF(blocks%inters(nn)%dat_loc)/1024.0d3)
                enddo
-               allocate (blocks%inters(nn)%rows_loc(blocks%inters(nn)%nr_loc))
-               allocate (blocks%inters(nn)%glo2loc(blocks%inters(nn)%nr))
-               blocks%inters(nn)%glo2loc = -1
-               blocks%inters(nn)%nr_loc = 0
-               do jj = 1, blocks%inters(nn)%nr
-                  idx = blocks%inters(nn)%rows(jj)
-                  ! write(*,*)inters(blocks%inters(nn)%idx)%rows(idx),head,tail
-                  if (inters(blocks%inters(nn)%idx)%rows(idx) >= head .and. inters(blocks%inters(nn)%idx)%rows(idx) <= tail) then
-                     blocks%inters(nn)%nr_loc = blocks%inters(nn)%nr_loc + 1
-                     blocks%inters(nn)%rows_loc(blocks%inters(nn)%nr_loc) = jj ! rows_loc stores indices in rows
-                     blocks%inters(nn)%glo2loc(jj) = blocks%inters(nn)%nr_loc
-                  endif
-               enddo
-               allocate (blocks%inters(nn)%dat_loc(blocks%inters(nn)%nr_loc, blocks%inters(nn)%nc))
-               call LogMemory(stats, SIZEOF(blocks%inters(nn)%dat_loc)/1024.0d3)
-            enddo
 
-            ! extract entries on an array of intersections for each block
+               ! extract entries on an array of intersections for each block
 
-            if (blocks%style == 1) then
-               call Full_block_extraction(blocks, inters, ptree, msh, stats, option)
-            else
-               if (blocks%level_butterfly == 0) then
-                  call LR_block_extraction(blocks, inters, ptree, msh, stats)
+               if (blocks%style == 1) then
+                  call Full_block_extraction(blocks, inters, ptree, msh, stats, option)
                else
-                  call BF_block_extraction(blocks, inters, ptree, msh, stats)
+                  if (blocks%level_butterfly == 0) then
+                     call LR_block_extraction(blocks, inters, ptree, msh, stats)
+                  else
+                     call BF_block_extraction(blocks, inters, ptree, msh, stats)
+                  endif
                endif
-            endif
 
-            ! finalize the lists of lists of rows and columns for each block because they have been transferred to intersections
-            call list_finalizer(blocks%lstr)
-            call list_finalizer(blocks%lstc)
-         end select
-         cur => cur%next
-      enddo
+               ! finalize the lists of lists of rows and columns for each block because they have been transferred to intersections
+               call list_finalizer(blocks%lstr)
+               call list_finalizer(blocks%lstc)
+            end select
+            cur => cur%next
+         enddo
 #ifdef HAVE_TASKLOOP
-      !$omp end single
-      !$omp end parallel
+         !$omp end single
+         !$omp end parallel
 #endif
-      n3 = MPI_Wtime()
-      stats%Time_Entry_BF = stats%Time_Entry_BF + n3-n2
+         n3 = MPI_Wtime()
+         stats%Time_Entry_BF = stats%Time_Entry_BF + n3-n2
 
-      call MPI_barrier(ptree%Comm, ierr)
-      n3 = MPI_Wtime()
-      ! redistribute from blocks' intersections to the global intersecions inters
-      if (flag2D == 1) then ! if each intersection is only needed by one processor, the communication can be optimized
-         call BPACK_all2all_inters(Ninter, inters, lstblk, stats, ptree, 1, ptree%nproc, Npmap, pmaps)
-      else
-         call BPACK_all2all_inters_optimized(Ninter, inters, lstblk, stats, ptree, 1, ptree%nproc, Npmap, pmaps)
+         call MPI_barrier(ptree%Comm, ierr)
+         n3 = MPI_Wtime()
+         ! redistribute from blocks' intersections to the global intersecions inters
+         if (flag2D == 1) then ! if each intersection is only needed by one processor, the communication can be optimized
+            call BPACK_all2all_inters(Ninter, inters, lstblk, stats, ptree, 1, ptree%nproc, Npmap, pmaps)
+         else
+            call BPACK_all2all_inters_optimized(Ninter, inters, lstblk, stats, ptree, 1, ptree%nproc, Npmap, pmaps)
+         endif
+
+         n4 = MPI_Wtime()
+         stats%Time_Entry_Comm = stats%Time_Entry_Comm + n4-n3
+
+         ! deallocate intersections at each block
+         cur => lstblk%head
+         do ii = 1, lstblk%num_nods
+            select type (ptr=>cur%item)
+            type is (block_ptr)
+               blocks => ptr%ptr
+               do nn = 1, size(blocks%inters, 1)
+                  if (associated(blocks%inters(nn)%dat)) then
+                     call LogMemory(stats, -SIZEOF(blocks%inters(nn)%dat)/1024.0d3)
+                     deallocate (blocks%inters(nn)%dat)
+                  endif
+                  if (associated(blocks%inters(nn)%dat_loc))then
+                     call LogMemory(stats, -SIZEOF(blocks%inters(nn)%dat_loc)/1024.0d3)
+                     deallocate (blocks%inters(nn)%dat_loc)
+                  endif
+                  if (allocated(blocks%inters(nn)%rows)) deallocate (blocks%inters(nn)%rows)
+                  if (allocated(blocks%inters(nn)%cols)) deallocate (blocks%inters(nn)%cols)
+                  if (allocated(blocks%inters(nn)%rows_loc)) deallocate (blocks%inters(nn)%rows_loc)
+                  blocks%inters(nn)%nr = 0
+                  blocks%inters(nn)%nr_loc = 0
+                  blocks%inters(nn)%nc = 0
+                  blocks%inters(nn)%idx = 0
+               enddo
+               deallocate (blocks%inters)
+               ! (the rows taken from the GPUs, HODLR_gpu_fill_rows)
+               if (allocated(blocks%gpu_urow)) deallocate (blocks%gpu_urow)
+               if (allocated(blocks%gpu_vrow)) deallocate (blocks%gpu_vrow)
+               if (allocated(blocks%gpu_u)) deallocate (blocks%gpu_u)
+               if (allocated(blocks%gpu_v)) deallocate (blocks%gpu_v)
+            end select
+            cur => cur%next
+         enddo
       endif
-
-      n4 = MPI_Wtime()
-      stats%Time_Entry_Comm = stats%Time_Entry_Comm + n4-n3
-
-      ! deallocate intersections at each block
-      cur => lstblk%head
-      do ii = 1, lstblk%num_nods
-         select type (ptr=>cur%item)
-         type is (block_ptr)
-            blocks => ptr%ptr
-            do nn = 1, size(blocks%inters, 1)
-               if (associated(blocks%inters(nn)%dat)) then
-                  call LogMemory(stats, -SIZEOF(blocks%inters(nn)%dat)/1024.0d3)
-                  deallocate (blocks%inters(nn)%dat)
-               endif
-               if (associated(blocks%inters(nn)%dat_loc))then
-                  call LogMemory(stats, -SIZEOF(blocks%inters(nn)%dat_loc)/1024.0d3)
-                  deallocate (blocks%inters(nn)%dat_loc)
-               endif
-               if (allocated(blocks%inters(nn)%rows)) deallocate (blocks%inters(nn)%rows)
-               if (allocated(blocks%inters(nn)%cols)) deallocate (blocks%inters(nn)%cols)
-               if (allocated(blocks%inters(nn)%rows_loc)) deallocate (blocks%inters(nn)%rows_loc)
-               blocks%inters(nn)%nr = 0
-               blocks%inters(nn)%nr_loc = 0
-               blocks%inters(nn)%nc = 0
-               blocks%inters(nn)%idx = 0
-            enddo
-            deallocate (blocks%inters)
-         end select
-         cur => cur%next
-      enddo
 
       ! finalize the list of block_ptr
       call list_finalizer(lstblk)
@@ -4704,6 +7291,152 @@ contains
       ! endif
 
    end subroutine BPACK_ExtractElement
+
+
+!!!!!!! extract a list of intersections from a bmat built on a subset of the ranks of the caller
+   !> The block extraction (elem_extract=1: the rounds of
+   !> element_Zmn_blocklist_user, collective over ptree_caller%Comm) of a
+   !> matrix on ptree_caller from the entries of another one, bmat, built on a
+   !> subset of its ranks (ptree%Comm, any size).  bmat, option, msh, stats and
+   !> ptree are the source's, associated on its ranks only.  The
+   !> intersections are the caller's, each owned by one rank of ptree_caller
+   !> (pmaps of 1 x 1 grids, pgidx from 1); indices as for
+   !> BPACK_ExtractElement.  The source extracts each intersection
+   !> (BPACK_ExtractElement, collective over ptree%Comm) on the source rank of
+   !> its owner, or for an owner outside the source on a proxy (its rank
+   !> modulo the source's size), which sends the entries to the owner
+   subroutine BPACK_ExtractElement_Bridge(bmat, option, msh, stats, ptree, ptree_caller, Ninter, allrows, allcols, &
+                                          alldat_loc, rowidx, colidx, pgidx, Npmap, pmaps)
+      implicit none
+      type(Bmatrix), pointer::bmat
+      type(Hoption), pointer::option
+      type(mesh), pointer::msh
+      type(Hstat), pointer::stats
+      type(proctree), pointer::ptree
+      type(proctree)::ptree_caller
+      integer:: Ninter, Npmap
+      integer:: allrows(:), allcols(:)
+      DT, target::alldat_loc(:)
+      integer::colidx(Ninter), rowidx(Ninter), pgidx(Ninter), pmaps(Npmap, 3)
+      integer, allocatable :: srcid(:), tgtid(:), owner(:), from(:), pmaps_s(:, :), rows1(:), cols1(:)
+      integer, allocatable :: scount(:), sdisp(:), rcount(:), rdisp(:)
+      integer(kind=8), allocatable :: pos(:)
+      DT, allocatable :: dat_s(:), sbuf(:), rbuf(:)
+      logical insrc
+      integer nproc, me, nsrc, mysrc, t, pp, nn, ierr
+      integer(kind=8) :: sz, at, nsend, nrecv, nloc
+
+      insrc = associated(bmat)
+      nproc = ptree_caller%nproc
+      me = ptree_caller%MyID
+
+      ! the source's ranks among the caller's
+      mysrc = -1
+      if (insrc) mysrc = ptree%MyID
+      allocate (srcid(0:nproc - 1))
+      call MPI_ALLGATHER(mysrc, 1, MPI_INTEGER, srcid, 1, MPI_INTEGER, ptree_caller%Comm, ierr)
+      nsrc = count(srcid >= 0)
+      call BPACK_require(nsrc > 0, 'BPACK_ExtractElement_Bridge: no rank of the caller holds the source matrix')
+      allocate (tgtid(0:nsrc - 1))
+      tgtid = -1
+      do t = 0, nproc - 1
+         if (srcid(t) < 0) cycle
+         call BPACK_require(srcid(t) < nsrc, 'BPACK_ExtractElement_Bridge: the source ranks are not a subset of the caller''s')
+         call BPACK_require(tgtid(srcid(t)) == -1, 'BPACK_ExtractElement_Bridge: the source ranks are not a subset of the caller''s')
+         tgtid(srcid(t)) = t
+      enddo
+      if (insrc) call BPACK_require(ptree%nproc == nsrc, &
+                             'BPACK_ExtractElement_Bridge: the source ranks are not a subset of the caller''s')
+
+      ! the owner of each intersection (a rank of the caller) and the rank of the caller that extracts it
+      allocate (owner(Ninter), from(Ninter))
+      do nn = 1, Ninter
+         pp = pgidx(nn)
+         call BPACK_require(pmaps(pp, 1) == 1 .and. pmaps(pp, 2) == 1, &
+                     'BPACK_ExtractElement_Bridge: an intersection owned by more than one rank (elem_extract=1 only)')
+         owner(nn) = pmaps(pp, 3)
+         if (srcid(owner(nn)) >= 0) then
+            from(nn) = owner(nn)
+         else
+            from(nn) = tgtid(mod(owner(nn), nsrc))
+         endif
+      enddo
+
+      ! the extraction on the source, each intersection on the source rank of from(nn)
+      nloc = 0
+      do nn = 1, Ninter
+         if (from(nn) == me) nloc = nloc + int(rowidx(nn), 8)*colidx(nn)
+      enddo
+      allocate (dat_s(max(nloc, 1_8)))
+      if (insrc) then
+         allocate (pmaps_s(Npmap, 3))
+         do pp = 1, Npmap
+            pmaps_s(pp, 1:2) = 1
+            pmaps_s(pp, 3) = 0
+            if (pmaps(pp, 1) == 1 .and. pmaps(pp, 2) == 1) then
+               t = pmaps(pp, 3)
+               if (srcid(t) >= 0) then
+                  pmaps_s(pp, 3) = srcid(t)
+               else
+                  pmaps_s(pp, 3) = mod(t, nsrc)
+               endif
+            endif
+         enddo
+         allocate (rows1(max(1, sum(rowidx))), cols1(max(1, sum(colidx))))
+         rows1(1:sum(rowidx)) = allrows(1:sum(rowidx))
+         cols1(1:sum(colidx)) = allcols(1:sum(colidx))
+         call BPACK_ExtractElement(bmat, option, msh, stats, ptree, Ninter, rows1, cols1, dat_s, rowidx, colidx, &
+                                   pgidx, Npmap, pmaps_s)
+         deallocate (pmaps_s, rows1, cols1)
+      endif
+
+      ! the entries to their owners (in the order of the intersections, by sender and receiver)
+      allocate (scount(0:nproc - 1), sdisp(0:nproc - 1), rcount(0:nproc - 1), rdisp(0:nproc - 1), pos(0:nproc - 1))
+      scount = 0
+      rcount = 0
+      nsend = 0
+      nrecv = 0
+      do nn = 1, Ninter
+         sz = int(rowidx(nn), 8)*colidx(nn)
+         if (from(nn) == me) then
+            scount(owner(nn)) = scount(owner(nn)) + int(sz)
+            nsend = nsend + sz
+         endif
+         if (owner(nn) == me) then
+            rcount(from(nn)) = rcount(from(nn)) + int(sz)
+            nrecv = nrecv + sz
+         endif
+      enddo
+      call BPACK_require(nsend < 2_8**31 .and. nrecv < 2_8**31, 'BPACK_ExtractElement_Bridge: more than 2^31 entries in a round')
+      sdisp(0) = 0
+      rdisp(0) = 0
+      do t = 1, nproc - 1
+         sdisp(t) = sdisp(t - 1) + scount(t - 1)
+         rdisp(t) = rdisp(t - 1) + rcount(t - 1)
+      enddo
+      allocate (sbuf(max(nsend, 1_8)), rbuf(max(nrecv, 1_8)))
+      pos = sdisp
+      at = 0
+      do nn = 1, Ninter
+         if (from(nn) /= me) cycle
+         sz = int(rowidx(nn), 8)*colidx(nn)
+         sbuf(pos(owner(nn)) + 1:pos(owner(nn)) + sz) = dat_s(at + 1:at + sz)
+         pos(owner(nn)) = pos(owner(nn)) + sz
+         at = at + sz
+      enddo
+      call MPI_ALLTOALLV(sbuf, scount, sdisp, MPI_DT, rbuf, rcount, rdisp, MPI_DT, ptree_caller%Comm, ierr)
+      pos = rdisp
+      at = 0
+      do nn = 1, Ninter
+         if (owner(nn) /= me) cycle
+         sz = int(rowidx(nn), 8)*colidx(nn)
+         alldat_loc(at + 1:at + sz) = rbuf(pos(from(nn)) + 1:pos(from(nn)) + sz)
+         pos(from(nn)) = pos(from(nn)) + sz
+         at = at + sz
+      enddo
+
+      deallocate (srcid, tgtid, owner, from, dat_s, scount, sdisp, rcount, rdisp, pos, sbuf, rbuf)
+   end subroutine BPACK_ExtractElement_Bridge
 
 !!!!!!! check error of BPACK construction using parallel element extraction
    subroutine BPACK_CheckError_entry(bmat, option, msh, ker, stats, ptree)
@@ -4738,6 +7471,7 @@ contains
       integer, allocatable:: allrows(:), allcols(:), pmaps(:, :)
       integer, allocatable::datidx(:), colidx(:), rowidx(:), pgidx(:)
       DT, target, allocatable::alldat_loc(:)
+      DT, allocatable::dat_gpu(:)
       integer:: Ninter, nr, nrmax, nc, ncmax, ntot_loc, level, Npmap, nproc, npavr, np
       type(intersect)::submats(1)
 
@@ -4846,6 +7580,27 @@ contains
       n1 = MPI_Wtime()
       call BPACK_ExtractElement(bmat, option, msh, stats, ptree, Ninter, allrows, allcols, alldat_loc, rowidx, colidx, pgidx, Npmap, pmaps)
       n2 = MPI_Wtime()
+      ! (BPACK_CHECK=hodlr: the same entries with the host factors overwritten by a sentinel and marked unfilled, so
+      ! that the extraction takes the rows it reads from the GPUs; then the host factors restored from the GPUs)
+      if (option%format == HODLR .and. option%HODLR_use_gpu > 0 .and. HODLR_gpu_check_level() > 0) then
+         if (c_associated(bmat%ho_bf%gpu) .and. .not. bmat%ho_bf%gpu_host_stale) then
+            allocate (dat_gpu(max(1, idx_dat)))
+            dat_gpu = 0
+            call HODLR_gpu_poison_host(bmat%ho_bf, option, ptree)
+            call BPACK_ExtractElement(bmat, option, msh, stats, ptree, Ninter, allrows, allcols, dat_gpu, rowidx, &
+                                      colidx, pgidx, Npmap, pmaps)
+            call HODLR_gpu_fetch_host(bmat%ho_bf, option, ptree)
+            vtmp = 0
+            if (idx_dat > 0) vtmp = maxval(abs(dat_gpu(1:idx_dat) - alldat_loc(1:idx_dat)))
+            call MPI_ALLREDUCE(vtmp, v3, 1, MPI_DOUBLE_PRECISION, MPI_MAX, ptree%Comm, ierr)
+            vtmp = 0
+            if (idx_dat > 0) vtmp = maxval(abs(alldat_loc(1:idx_dat)))
+            call MPI_ALLREDUCE(vtmp, v1, 1, MPI_DOUBLE_PRECISION, MPI_MAX, ptree%Comm, ierr)
+            if (ptree%MyID == Main_ID) write (*, '(A,Es11.3,A,Es11.3)') ' HODLR GPU check (entries): largest difference'// &
+               ' of the entries from the rows on the GPUs to those from the host factors', v3, ', largest entry', v1
+            deallocate (dat_gpu)
+         endif
+      endif
 
       ! compare extracted values with element_Zmn
       v1 = 0
@@ -5817,7 +8572,10 @@ contains
 
    end subroutine BPACK_all2all_inters_optimized
 
-   recursive subroutine HODLR_MapIntersec2Block(ho_bf1, option, stats, msh, ptree, inters, nth, lstr, lstc, lstblk, level_c, bidx, flag)
+   !> members (default .false.): record a block on every rank of its parent node's group (HODLR_gpu_extract_blocks), not
+   !> only on those of its own group
+   recursive subroutine HODLR_MapIntersec2Block(ho_bf1, option, stats, msh, ptree, inters, nth, lstr, lstc, lstblk, level_c, bidx, flag, &
+                                                members)
 
       implicit none
       type(Hoption)::option
@@ -5836,6 +8594,11 @@ contains
       integer flag, num_nods
       type(block_ptr)::blk_ptr
       real(kind=8)::n1, n0
+      logical, optional :: members
+      logical mem
+
+      mem = .false.
+      if (present(members)) mem = members
 
       if (flag == 0) then ! inverse blocks
          blocks => ho_bf1%levels(level_c)%BP_inverse(bidx)%LL(1)%matrices_block(1)
@@ -5843,7 +8606,7 @@ contains
          col_group = blocks%col_group
          if (IOwnPgrp(ptree, blocks%pgno)) then
          if (level_c == ho_bf1%Maxlevel + 1) then
-            call HODLR_MapIntersec2Block(ho_bf1, option, stats, msh, ptree, inters, nth, lstr, lstc, lstblk, level_c, bidx, 1)
+            call HODLR_MapIntersec2Block(ho_bf1, option, stats, msh, ptree, inters, nth, lstr, lstc, lstblk, level_c, bidx, 1, mem)
          else
             clstr(1)%idx = nth
             clstr(2)%idx = nth
@@ -5896,10 +8659,10 @@ contains
             ! n1 = MPI_Wtime()
             ! time_tmp = time_tmp + n1 - n0
 
-            if (clstr(1)%num_nods > 0 .and. clstc(2)%num_nods > 0) call HODLR_MapIntersec2Block(ho_bf1, option, stats, msh, ptree, inters, nth, clstr(1), clstc(2), lstblk, level_c, 2*bidx - 1, 1)
-            if (clstr(2)%num_nods > 0 .and. clstc(1)%num_nods > 0) call HODLR_MapIntersec2Block(ho_bf1, option, stats, msh, ptree, inters, nth, clstr(2), clstc(1), lstblk, level_c, 2*bidx, 1)
-            if (clstr(1)%num_nods > 0 .and. clstc(1)%num_nods > 0) call HODLR_MapIntersec2Block(ho_bf1, option, stats, msh, ptree, inters, nth, clstr(1), clstc(1), lstblk, level_c + 1, 2*bidx - 1, 0)
-            if (clstr(2)%num_nods > 0 .and. clstc(2)%num_nods > 0) call HODLR_MapIntersec2Block(ho_bf1, option, stats, msh, ptree, inters, nth, clstr(2), clstc(2), lstblk, level_c + 1, 2*bidx, 0)
+            if (clstr(1)%num_nods > 0 .and. clstc(2)%num_nods > 0) call HODLR_MapIntersec2Block(ho_bf1, option, stats, msh, ptree, inters, nth, clstr(1), clstc(2), lstblk, level_c, 2*bidx - 1, 1, mem)
+            if (clstr(2)%num_nods > 0 .and. clstc(1)%num_nods > 0) call HODLR_MapIntersec2Block(ho_bf1, option, stats, msh, ptree, inters, nth, clstr(2), clstc(1), lstblk, level_c, 2*bidx, 1, mem)
+            if (clstr(1)%num_nods > 0 .and. clstc(1)%num_nods > 0) call HODLR_MapIntersec2Block(ho_bf1, option, stats, msh, ptree, inters, nth, clstr(1), clstc(1), lstblk, level_c + 1, 2*bidx - 1, 0, mem)
+            if (clstr(2)%num_nods > 0 .and. clstc(2)%num_nods > 0) call HODLR_MapIntersec2Block(ho_bf1, option, stats, msh, ptree, inters, nth, clstr(2), clstc(2), lstblk, level_c + 1, 2*bidx, 0, mem)
 
             deallocate (clstc(1)%dat)
             deallocate (clstc(2)%dat)
@@ -5913,7 +8676,7 @@ contains
          row_group = blocks%row_group
          col_group = blocks%col_group
 
-         if (IOwnPgrp(ptree, blocks%pgno)) then
+         if (mem .or. IOwnPgrp(ptree, blocks%pgno)) then
             if (blocks%lstr%num_nods == 0) then
                blk_ptr%ptr => blocks
                call append(lstblk, blk_ptr)
@@ -5958,14 +8721,14 @@ contains
          clstc(bb)%idx = nth
       enddo
 
-      allocate (rowblocks(BP%LL(ll)%Nbound))
-      allocate (order_r(BP%LL(ll)%Nbound))
-      allocate (colblocks(BP%LL(ll)%Nbound))
-      allocate (order_c(BP%LL(ll)%Nbound))
+      allocate (rowblocks(BP_nblk(BP%LL(ll))))
+      allocate (order_r(BP_nblk(BP%LL(ll))))
+      allocate (colblocks(BP_nblk(BP%LL(ll))))
+      allocate (order_c(BP_nblk(BP%LL(ll))))
       ! row0 = 0
       ! col0 = 0
       ! sort = 0
-      do bb = 1, BP%LL(ll)%Nbound
+      do bb = 1, BP_nblk(BP%LL(ll))
          rowblocks(bb) = BP%LL(ll)%matrices_block(bb)%row_group
          colblocks(bb) = BP%LL(ll)%matrices_block(bb)%col_group
          ! if (rowblocks(bb) < row0 .or. colblocks(bb) < col0) then
@@ -5975,8 +8738,8 @@ contains
          ! row0 = rowblocks(bb)
          ! col0 = colblocks(bb)
       enddo
-      call quick_sort_int(rowblocks,order_r,BP%LL(ll)%Nbound)
-      call quick_sort_int(colblocks,order_c,BP%LL(ll)%Nbound)
+      call quick_sort_int(rowblocks,order_r,BP_nblk(BP%LL(ll)))
+      call quick_sort_int(colblocks,order_c,BP_nblk(BP%LL(ll)))
 
       ! call assert(sort == 0, 'the rowblocks and colblocks need sorting first')
 
@@ -5995,7 +8758,7 @@ contains
                   exit
                endif
             enddo
-            do cc=bb+1,BP%LL(ll)%Nbound
+            do cc=bb+1,BP_nblk(BP%LL(ll))
                if(rowblocks(cc)==row0)then
                   clstr(order_r(cc))%num_nods = clstr(order_r(cc))%num_nods + 1
                   clstr(order_r(cc))%dat(clstr(order_r(cc))%num_nods) = lstr%dat(ii)
@@ -6018,7 +8781,7 @@ contains
                   exit
                endif
             enddo
-            do cc=bb+1,BP%LL(ll)%Nbound
+            do cc=bb+1,BP_nblk(BP%LL(ll))
                if(colblocks(cc)==col0)then
                   clstc(order_c(cc))%num_nods = clstc(order_c(cc))%num_nods + 1
                   clstc(order_c(cc))%dat(clstc(order_c(cc))%num_nods) = lstc%dat(ii)
@@ -6052,8 +8815,8 @@ contains
       deallocate (order_c)
 
       if (ll < BP%Lplus) then
-         if (BP%LL(ll + 1)%Nbound > 0) then
-            call BP_MapIntersec2Block(BP, option, stats, msh, ptree, inters, nth, lstr, lstc, lstblk, ll + 1, BP%LL(ll + 1)%Nbound)
+         if (BP_nblk(BP%LL(ll + 1)) > 0) then
+            call BP_MapIntersec2Block(BP, option, stats, msh, ptree, inters, nth, lstr, lstc, lstblk, ll + 1, BP_nblk(BP%LL(ll + 1)))
          endif
       endif
 

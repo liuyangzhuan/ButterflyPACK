@@ -18,6 +18,7 @@
 module BPACK_Utilities
    use MISC_Utilities
    use Bplus_Utilities
+   use BPACK_GPU
 
 contains
 
@@ -534,6 +535,7 @@ contains
 
       implicit none
       type(Bmatrix)::bmat
+      call BPACK_gpu_delete(bmat)
       if (allocated(bmat%xtrue)) then
          deallocate(bmat%xtrue)
       endif
@@ -614,6 +616,8 @@ contains
          if(present(stats))call LogMemory(stats, -SIZEOF(msh%nns)/1024.0d3)
          deallocate (msh%nns)
       endif
+      if (allocated(msh%knn_edges)) deallocate (msh%knn_edges)
+      if (allocated(msh%knn_rows)) deallocate (msh%knn_rows)
       if (allocated(msh%new2old))then
          if(present(stats))call LogMemory(stats, -SIZEOF(msh%new2old)/1024.0d3)
          deallocate (msh%new2old)
@@ -650,10 +654,14 @@ contains
             ! deallocate(ptree%pgrp(ii)%gd)
             ! ptree%pgrp(ii)%gd=>null()
             ! endif
+            ! (a one-process group's four contexts are one grid, CreatePtree: exited once)
             if (ptree%pgrp(ii)%ctxt /= -1) call blacs_gridexit_wrp(ptree%pgrp(ii)%ctxt)
-            if (ptree%pgrp(ii)%ctxt1D /= -1) call blacs_gridexit_wrp(ptree%pgrp(ii)%ctxt1D)
-            if (ptree%pgrp(ii)%ctxt1DCol /= -1) call blacs_gridexit_wrp(ptree%pgrp(ii)%ctxt1DCol)
-            if (ptree%pgrp(ii)%ctxt_head /= -1) call blacs_gridexit_wrp(ptree%pgrp(ii)%ctxt_head)
+            if (ptree%pgrp(ii)%ctxt1D /= -1 .and. ptree%pgrp(ii)%ctxt1D /= ptree%pgrp(ii)%ctxt) &
+               call blacs_gridexit_wrp(ptree%pgrp(ii)%ctxt1D)
+            if (ptree%pgrp(ii)%ctxt1DCol /= -1 .and. ptree%pgrp(ii)%ctxt1DCol /= ptree%pgrp(ii)%ctxt) &
+               call blacs_gridexit_wrp(ptree%pgrp(ii)%ctxt1DCol)
+            if (ptree%pgrp(ii)%ctxt_head /= -1 .and. ptree%pgrp(ii)%ctxt_head /= ptree%pgrp(ii)%ctxt) &
+               call blacs_gridexit_wrp(ptree%pgrp(ii)%ctxt_head)
             if (ptree%pgrp(ii)%Comm /= MPI_COMM_NULL) call MPI_Comm_free(ptree%pgrp(ii)%Comm, ierr)
          enddo
          deallocate (ptree%pgrp)
@@ -1261,6 +1269,7 @@ contains
       option%level_check = 10000
       option%precon = DIRECT
       option%iter_solver = GMRES
+      option%gmres_restart = 30
       option%xyzsort = TM
       option%lnoBP = 40000
       option%TwoLayerOnly = 1
@@ -1287,7 +1296,7 @@ contains
       option%ILU = 0
       option%Nbundle = 1
       option%near_para = BPACK_SafeEps
-      option%knn_near_para = 20d0
+      option%knn_near_para = 3d0
       option%format = HODLR
       option%verbosity = 0
       option%scale_factor = 1d0
@@ -1312,11 +1321,28 @@ contains
       option%bp_cnt_lr = 1
       option%less_adapt = 0
       option%reduction_threshold=8
+      option%H2_unstructured=0
       option%CA_level=10000
       option%H2_use_sketch=1
+      option%H2_lazy_schur=0
+      option%H2_compress_factors=0
+      option%H2_GEMM_split=16
+      option%H2_XRR_factor=0
+      option%H2_use_gpu=0
+      option%HODLR_use_gpu=0
+      option%HODLR_gpu_pieces=4
+      option%H2_CA_staged_halo=0
+      option%H2_CA_owner_component=0
+      option%H2_CA_pack_shared=0
+      option%H2_CA_solve=0
+      option%H2_CA_owner_serial=0
       option%H2_ID_radius=2
       option%H2_ID_proxy=0
       option%H2_ID_proxy_points=8
+      option%H2_s_op=0d0
+      option%H2_partial=0
+      option%H2_partial_extract=0
+      option%H2_extract=0
 
    end subroutine SetDefaultOptions
 
@@ -1363,16 +1389,82 @@ contains
                   read (strings1, *) option%precon
                else if (trim(strings) == '--ca_level' .or. trim(strings) == '--CA_level') then
                   read (strings1, *) option%CA_level
+               else if (trim(strings) == '--h2_unstructured' .or. trim(strings) == '--H2_unstructured') then
+                  read (strings1, *) option%H2_unstructured
                else if (trim(strings) == '--h2_use_sketch' .or. trim(strings) == '--H2_use_sketch') then
                   read (strings1, *) option%H2_use_sketch
+               else if (trim(strings) == '--h2_lazy_schur' .or. trim(strings) == '--H2_lazy_schur') then
+                  read (strings1, *) option%H2_lazy_schur
+               else if (trim(strings) == '--h2_compress_factors' .or. trim(strings) == '--H2_compress_factors') then
+                  read (strings1, *) option%H2_compress_factors
+               else if (trim(strings) == '--h2_gemm_split' .or. trim(strings) == '--H2_GEMM_split') then
+                  read (strings1, *) option%H2_GEMM_split
+               else if (trim(strings) == '--h2_xrr_factor' .or. trim(strings) == '--H2_XRR_factor') then
+                  read (strings1, *) option%H2_XRR_factor
+               else if (trim(strings) == '--h2_use_gpu' .or. trim(strings) == '--H2_use_gpu') then
+                  read (strings1, *) option%H2_use_gpu
+               else if (trim(strings) == '--hodlr_use_gpu' .or. trim(strings) == '--HODLR_use_gpu') then
+                  read (strings1, *) option%HODLR_use_gpu
+               else if (trim(strings) == '--hodlr_gpu_pieces' .or. trim(strings) == '--HODLR_gpu_pieces') then
+                  read (strings1, *) option%HODLR_gpu_pieces
+               else if (trim(strings) == '--h2_ca_staged_halo' .or. trim(strings) == '--H2_CA_staged_halo') then
+                  read (strings1, *) option%H2_CA_staged_halo
+               else if (trim(strings) == '--h2_ca_owner_component' .or. trim(strings) == '--H2_CA_owner_component') then
+                  read (strings1, *) option%H2_CA_owner_component
+               else if (trim(strings) == '--h2_ca_pack_shared' .or. trim(strings) == '--H2_CA_pack_shared') then
+                  if (trim(strings1) == 'auto') then
+                     option%H2_CA_pack_shared = 0
+                  else if (trim(strings1) == 'always') then
+                     option%H2_CA_pack_shared = 1
+                  else if (trim(strings1) == 'never') then
+                     option%H2_CA_pack_shared = 2
+                  else
+                     read (strings1, *) option%H2_CA_pack_shared
+                  endif
+               else if (trim(strings) == '--h2_ca_solve' .or. trim(strings) == '--H2_CA_solve') then
+                  if (trim(strings1) == 'replicated') then
+                     option%H2_CA_solve = 0
+                  else if (trim(strings1) == 'home') then
+                     option%H2_CA_solve = 1
+                  else
+                     read (strings1, *) option%H2_CA_solve
+                  endif
+               else if (trim(strings) == '--h2_ca_owner_serial' .or. trim(strings) == '--H2_CA_owner_serial') then
+                  read (strings1, *) option%H2_CA_owner_serial
                else if (trim(strings) == '--h2_id_radius' .or. trim(strings) == '--H2_ID_radius') then
                   read (strings1, *) option%H2_ID_radius
                else if (trim(strings) == '--h2_id_proxy' .or. trim(strings) == '--H2_ID_proxy') then
                   read (strings1, *) option%H2_ID_proxy
                else if (trim(strings) == '--h2_id_proxy_points' .or. trim(strings) == '--H2_ID_proxy_points') then
                   read (strings1, *) option%H2_ID_proxy_points
+               else if (trim(strings) == '--h2_s_op' .or. trim(strings) == '--H2_s_op') then
+                  read (strings1, *) option%H2_s_op
+               else if (trim(strings) == '--h2_partial' .or. trim(strings) == '--H2_partial') then
+                  read (strings1, *) option%H2_partial
+               else if (trim(strings) == '--h2_partial_extract' .or. trim(strings) == '--H2_partial_extract') then
+                  if (trim(strings1) == 'auto') then
+                     option%H2_partial_extract = 0
+                  else if (trim(strings1) == 'device') then
+                     option%H2_partial_extract = 1
+                  else if (trim(strings1) == 'host') then
+                     option%H2_partial_extract = 2
+                  else
+                     read (strings1, *) option%H2_partial_extract
+                  endif
+               else if (trim(strings) == '--h2_extract' .or. trim(strings) == '--H2_extract') then
+                  if (trim(strings1) == 'auto') then
+                     option%H2_extract = 0
+                  else if (trim(strings1) == 'device') then
+                     option%H2_extract = 1
+                  else if (trim(strings1) == 'host') then
+                     option%H2_extract = 2
+                  else
+                     read (strings1, *) option%H2_extract
+                  endif
                else if (trim(strings) == '--iter_solver') then
                   read (strings1, *) option%iter_solver
+               else if (trim(strings) == '--gmres_restart') then
+                  read (strings1, *) option%gmres_restart
                else if (trim(strings) == '--xyzsort') then
                   read (strings1, *) option%xyzsort
                else if (trim(strings) == '--schulzorder') then
@@ -1491,11 +1583,28 @@ contains
       type(Hoption)::option, option1
 
       option1%Nmin_leaf = option%Nmin_leaf
+      option1%H2_unstructured = option%H2_unstructured
       option1%CA_level = option%CA_level
       option1%H2_use_sketch = option%H2_use_sketch
+      option1%H2_lazy_schur = option%H2_lazy_schur
+      option1%H2_compress_factors = option%H2_compress_factors
+      option1%H2_GEMM_split = option%H2_GEMM_split
+      option1%H2_XRR_factor = option%H2_XRR_factor
+      option1%H2_use_gpu = option%H2_use_gpu
+      option1%HODLR_use_gpu = option%HODLR_use_gpu
+      option1%HODLR_gpu_pieces = option%HODLR_gpu_pieces
+      option1%H2_CA_staged_halo = option%H2_CA_staged_halo
+      option1%H2_CA_owner_component = option%H2_CA_owner_component
+      option1%H2_CA_pack_shared = option%H2_CA_pack_shared
+      option1%H2_CA_solve = option%H2_CA_solve
+      option1%H2_CA_owner_serial = option%H2_CA_owner_serial
       option1%H2_ID_radius = option%H2_ID_radius
       option1%H2_ID_proxy = option%H2_ID_proxy
       option1%H2_ID_proxy_points = option%H2_ID_proxy_points
+      option1%H2_s_op = option%H2_s_op
+      option1%H2_partial = option%H2_partial
+      option1%H2_partial_extract = option%H2_partial_extract
+      option1%H2_extract = option%H2_extract
       option1%tol_comp = option%tol_comp
       option1%tol_Rdetect = option%tol_Rdetect
       option1%tol_LS = option%tol_LS
@@ -1506,6 +1615,7 @@ contains
       option1%level_check = option%level_check
       option1%precon = option%precon
       option1%iter_solver = option%iter_solver
+      option1%gmres_restart = option%gmres_restart
       option1%xyzsort = option%xyzsort
       option1%lnoBP = option%lnoBP
       option1%bp_cnt_lr = option%bp_cnt_lr
@@ -1575,8 +1685,19 @@ contains
             write (*, '(A18,A10)') 'algorithm', 'H2'
             write (*, '(A18,I8)') 'nmin_leaf', option%Nmin_leaf
             write (*, '(A20,I8)') 'reduction_threshold', option%reduction_threshold
+            write (*, '(A20,I8)') 'h2_unstructured', option%H2_unstructured
             write (*, '(A18,I8)') 'CA_level', option%CA_level
             write (*, '(A18,I8)') 'h2_use_sketch', option%H2_use_sketch
+            write (*, '(A18,I8)') 'h2_lazy_schur', option%H2_lazy_schur
+            write (*, '(A18,I8)') 'h2_compress_factors', option%H2_compress_factors
+            write (*, '(A18,I8)') 'h2_gemm_split', option%H2_GEMM_split
+            write (*, '(A18,I8)') 'h2_xrr_factor', option%H2_XRR_factor
+            write (*, '(A18,I8)') 'h2_use_gpu', option%H2_use_gpu
+            write (*, '(A20,I8)') 'h2_ca_staged_halo', option%H2_CA_staged_halo
+            write (*, '(A22,I8)') 'h2_ca_owner_component', option%H2_CA_owner_component
+            write (*, '(A18,I8)') 'h2_ca_pack_shared', option%H2_CA_pack_shared
+            write (*, '(A12,I8)') 'h2_ca_solve', option%H2_CA_solve
+            write (*, '(A19,I8)') 'h2_ca_owner_serial', option%H2_CA_owner_serial
             write (*, '(A18,I8)') 'h2_id_radius', option%H2_ID_radius
             write (*, '(A18,I8)') 'h2_id_proxy', option%H2_ID_proxy
             if(option%H2_ID_proxy==1)then
@@ -1584,11 +1705,16 @@ contains
             else if(option%H2_ID_proxy==2)then
                write (*, '(A18,I8)') 'baca_batch', option%BACA_Batch
             endif
+            write (*, '(A18,Es14.7)') 'h2_s_op', option%H2_s_op
+            write (*, '(A18,I8)') 'h2_partial', option%H2_partial
+            write (*, '(A20,I8)') 'h2_partial_extract', option%H2_partial_extract
+            write (*, '(A20,I8)') 'h2_extract', option%H2_extract
             write (*, '(A18,I8)') 'n_iter', option%n_iter
             write (*, '(A18,I8)') 'precon', option%precon
             write (*, '(A18,I8)') 'verbosity', option%verbosity
             write (*, '(A18,I8)') 'elem_extract', option%elem_extract
             write (*, '(A18,I8)') 'iter_solver', option%iter_solver
+            write (*, '(A18,I8)') 'gmres_restart', option%gmres_restart
             write (*, '(A18,Es14.7)') 'tol_comp', option%tol_comp
             write (*, '(A18,Es14.7)') 'tol_itersol', option%tol_itersol
             write (*, *) '***************************'
@@ -1627,6 +1753,7 @@ contains
                write (*, '(A18,I8)') 'fftw_plan_mode', option%fftw_plan_mode
                write (*, '(A18,I8)') 'use_parsec', option%use_parsec
                write (*, '(A18,I8)') 'iter_solver', option%iter_solver
+               write (*, '(A18,I8)') 'gmres_restart', option%gmres_restart
 
                write (*, '(A18,Es14.7)') 'rankrate', option%rankrate
                write (*, '(A18,Es14.7)') 'tol_comp', option%tol_comp
@@ -1675,6 +1802,7 @@ contains
                write (*, '(A18,I8)') 'fftw_plan_mode', option%fftw_plan_mode
                write (*, '(A18,I8)') 'use_parsec', option%use_parsec
                write (*, '(A18,I8)') 'iter_solver', option%iter_solver
+               write (*, '(A18,I8)') 'gmres_restart', option%gmres_restart
 
                write (*, '(A18,Es14.7)') 'rankrate', option%rankrate
                write (*, '(A18,Es14.7)') 'tol_comp', option%tol_comp
@@ -1721,7 +1849,10 @@ contains
                write (*, '(A18,I8)') 'use_fft_circulant', option%use_fft_circulant
                write (*, '(A18,I8)') 'fftw_plan_mode', option%fftw_plan_mode
                write (*, '(A18,I8)') 'use_parsec', option%use_parsec
+               write (*, '(A18,I8)') 'hodlr_use_gpu', option%HODLR_use_gpu
+               write (*, '(A18,I8)') 'hodlr_gpu_pieces', option%HODLR_gpu_pieces
                write (*, '(A18,I8)') 'iter_solver', option%iter_solver
+               write (*, '(A18,I8)') 'gmres_restart', option%gmres_restart
 
                write (*, '(A18,Es14.7)') 'tol_comp', option%tol_comp
                write (*, '(A18,Es14.7)') 'tol_Rdetect', option%tol_Rdetect
@@ -1771,6 +1902,7 @@ contains
                write (*, '(A18,I8)') 'fftw_plan_mode', option%fftw_plan_mode
                write (*, '(A18,I8)') 'use_parsec', option%use_parsec
                write (*, '(A18,I8)') 'iter_solver', option%iter_solver
+               write (*, '(A18,I8)') 'gmres_restart', option%gmres_restart
 
                write (*, '(A18,Es14.7)') 'rankrate', option%rankrate
                write (*, '(A18,Es14.7)') 'tol_comp', option%tol_comp
@@ -1822,6 +1954,7 @@ contains
                write (*, '(A18,I8)') 'fftw_plan_mode', option%fftw_plan_mode
                write (*, '(A18,I8)') 'use_parsec', option%use_parsec
                write (*, '(A18,I8)') 'iter_solver', option%iter_solver
+               write (*, '(A18,I8)') 'gmres_restart', option%gmres_restart
 
                write (*, '(A18,Es14.7)') 'tol_comp', option%tol_comp
                write (*, '(A18,Es14.7)') 'tol_Rdetect', option%tol_Rdetect
@@ -1869,6 +2002,7 @@ contains
                write (*, '(A18,I8)') 'fftw_plan_mode', option%fftw_plan_mode
                write (*, '(A18,I8)') 'use_parsec', option%use_parsec
                write (*, '(A18,I8)') 'iter_solver', option%iter_solver
+               write (*, '(A18,I8)') 'gmres_restart', option%gmres_restart
 
                write (*, '(A18,Es14.7)') 'rankrate', option%rankrate
                write (*, '(A18,Es14.7)') 'tol_comp', option%tol_comp
@@ -1930,6 +2064,7 @@ contains
                write (*, '(A18,I8)') 'fftw_plan_mode', option%fftw_plan_mode
                write (*, '(A18,I8)') 'use_parsec', option%use_parsec
                write (*, '(A18,I8)') 'iter_solver', option%iter_solver
+               write (*, '(A18,I8)') 'gmres_restart', option%gmres_restart
 
                write (*, '(A18,Es14.7)') 'rankrate', option%rankrate
                write (*, '(A18,Es14.7)') 'tol_comp', option%tol_comp
@@ -1980,6 +2115,7 @@ contains
                write (*, '(A18,I8)') 'fftw_plan_mode', option%fftw_plan_mode
                write (*, '(A18,I8)') 'use_parsec', option%use_parsec
                write (*, '(A18,I8)') 'iter_solver', option%iter_solver
+               write (*, '(A18,I8)') 'gmres_restart', option%gmres_restart
                write (*, '(A18,I8)') 'use_qtt', option%use_qtt
 
                write (*, '(A18,Es14.7)') 'tol_comp', option%tol_comp
@@ -2024,6 +2160,7 @@ contains
                write (*, '(A18,I8)') 'fftw_plan_mode', option%fftw_plan_mode
             write (*, '(A18,I8)') 'use_parsec', option%use_parsec
             write (*, '(A18,I8)') 'iter_solver', option%iter_solver
+            write (*, '(A18,I8)') 'gmres_restart', option%gmres_restart
             write (*, '(A18,I8)') 'use_qtt', option%use_qtt
 
             write (*, '(A18,Es14.7)') 'rankrate', option%rankrate

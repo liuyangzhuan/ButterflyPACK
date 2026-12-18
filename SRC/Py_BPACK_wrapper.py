@@ -6,6 +6,21 @@ import time
 import pickle
 import numpy as np
 
+# The GPU evaluators of the entries (GPU_INTERFACE/bpack_gpu.h, doc/gpu_kernels.md):
+# their flags, and the entry-list evaluator's C type, values[e] = K(rows[e], cols[e])
+# for e < count (device pointers) on the cudaStream_t `stream`
+BPACK_GPU_SYMMETRIC = 1
+BPACK_GPU_COORDINATES = 2
+GPU_LIST_EVALUATOR = ctypes.CFUNCTYPE(
+    None,
+    ctypes.c_int64,   # count
+    ctypes.c_void_p,  # rows (int64)
+    ctypes.c_void_p,  # cols (int64)
+    ctypes.c_void_p,  # values (the matrix's type)
+    ctypes.c_void_p,  # stream
+    ctypes.c_void_p   # user
+)
+
 def py_bpack_setup(sp):
     # Define the function signatures as shown in your original code
 
@@ -17,6 +32,20 @@ def py_bpack_setup(sp):
         ctypes.POINTER(ctypes.c_int),
         ctypes.c_int,
         ctypes.POINTER(ctypes.c_void_p)
+    ]
+    # the two steps of py_bpack_init_compute (a GPU evaluator is registered in between)
+    sp.py_bpack_init.restype = None
+    sp.py_bpack_init.argtypes = [
+        ctypes.c_int, ctypes.c_int,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p)
+    ]
+    sp.py_bpack_compute.restype = None
+    sp.py_bpack_compute.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_int)
     ]
     sp.py_bpack_factor.restype = None
     sp.py_bpack_factor.argtypes = [
@@ -31,6 +60,26 @@ def py_bpack_setup(sp):
     sp.py_bpack_logdet.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes_dt), ctypes.POINTER(ctypes_rdt)]
     sp.py_bpack_free.restype = None
     sp.py_bpack_free.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
+    sp.py_bpack_set_gpu_entry_source.restype = None
+    sp.py_bpack_set_gpu_entry_source.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_char_p,
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_int,
+        ctypes.c_int
+    ]
+    sp.py_bpack_set_gpu_list_evaluator.restype = None
+    sp.py_bpack_set_gpu_list_evaluator.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        GPU_LIST_EVALUATOR,
+        ctypes.c_void_p,
+        ctypes.c_int
+    ]
+    sp.py_bpack_gpu_warm_up.restype = None
+    sp.py_bpack_gpu_warm_up.argtypes = [
+        ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(ctypes.c_double)
+    ]
     sp.py_bpack_terminate.restype = None
     sp.py_bpack_terminate.argtypes = None
 
@@ -82,7 +131,11 @@ def wait_for_flag(expected_flag, control_file, poll_interval=0.001):
 
 
 ####################### initialization and factorization
-def bpack_factor(payload, verbosity=False, nofactor=False, fid=0):
+# h2_s_op: this matrix's H2_s_op (format 7: the IDs' absolute floor tol_comp*h2_s_op;
+# at most ||A|| for compression-only H2, at most 1/||A^-1|| for the factorization,
+# e.g. tau^2 for K + tau^2 I).  None: the worker's command-line value (default 0, off).
+# The payload key "_butterflypack_H2_s_op" does the same.
+def bpack_factor(payload, verbosity=False, nofactor=False, fid=0, h2_s_op=None):
 
     MAX_ID_FILE = int(os.getenv("MAX_ID_FILE", "10"))
     if fid > MAX_ID_FILE:
@@ -101,6 +154,8 @@ def bpack_factor(payload, verbosity=False, nofactor=False, fid=0):
     DATA_FILE=os.getenv("DATA_FILE", "data.bin")
     request_payload = dict(payload)
     request_payload["_butterflypack_nofactor"] = bool(nofactor)
+    if h2_s_op is not None:
+        request_payload["_butterflypack_H2_s_op"] = float(h2_s_op)
     with open(f"{DATA_FILE}.{fid}", "wb") as f:
         pickle.dump(request_payload, f)
     with open(f"{CONTROL_FILE}.{fid}", "w") as f:

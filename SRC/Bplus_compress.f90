@@ -21,6 +21,8 @@
 #include "ButterflyPACK_config.fi"
 module Bplus_compress
    use BPACK_DEFS
+   use BPACK_GPU
+   use iso_c_binding
    use MISC_Utilities
    use Bplus_randomizedop
    use BPACK_structure
@@ -35,6 +37,7 @@ contains
       implicit none
 
       integer Nboundall, Ninadmissible, statflag
+      integer myflag_drain
       integer boundary_map(:,:)
       integer groupm_start
 
@@ -67,9 +70,26 @@ contains
       type(intersect), allocatable :: submats(:)
       type(intersect) :: submats_dummy(1)
 
+      !>**** the level's rank-reveal on the device (GPU_BACKEND/bf_gpu)
+      logical :: gpu_id
+      !>**** the level's entries left on the device by the butterfly's GPU
+      !> evaluator for that rank-reveal, rather than brought to the host
+      logical :: entries_dev
+      integer :: g_info, g_trans
+      integer, allocatable :: g_rows(:), g_cols(:), g_rank(:), g_jpvt(:)
+      integer(kind=8), allocatable :: g_xoff(:)
+      integer, allocatable :: g_joff(:)
+      type(c_ptr), allocatable :: g_blk(:)
+      DT, allocatable, target :: g_x(:)   ! target: its address goes to the bridge
+      DT, pointer :: g_xp(:, :)
+
 
       DT:: mat_dummy(1, 1)
+      !>**** seconds by phase, for BPACK_TRACE=phase: sampling, entries, the
+      !> device's rank-reveal, the placement, the level's end
+      real(kind=8) :: tph(5), tq
       Memory = 0.
+      tph = 0
 
       blocks%rankmax = -100000
       blocks%rankmin = 100000
@@ -160,48 +180,94 @@ contains
             enddo
 
 
+            entries_dev = .false.
             if(option%forwardN15flag==3)then
                call assert(option%pat_comp==1,'forwardN15flag=3 currently only supports pat_comp=1')
                call BF_compress_NlogN_tree_R_sample(submats, nr, nc, idx_r, idx_c, inc_r, inc_c, blocks, boundary_map, Nboundall, Ninadmissible, groupm_start, option, stats, msh, ker, ptree, level, flops1)
                flops =flops+flops1
             else
                n1 = MPI_Wtime()
-               nnz_loc=0
-               do index_ij = 1, nr*nc
-                  index_i_loc = (index_ij - 1)/nc + 1
-                  index_j_loc = mod(index_ij - 1, nc) + 1
-                  index_i = (index_i_loc - 1)*inc_r + idx_r
-                  index_j = (index_j_loc - 1)*inc_c + idx_c
-                  call BF_compress_NlogN_oneblock_R_sample(submats,blocks, boundary_map, Nboundall, Ninadmissible, groupm_start, option, stats, msh, ker, ptree, index_i, index_j, index_ij,level, nnz_loc, flops1)
-                  flops =flops+flops1
-               enddo
+               call sample_level('R', nnz_loc, flops1)
+               flops = flops + flops1
                n2 = MPI_Wtime()
+               tph(1) = tph(1) + n2 - n1
                ! time_tmp = time_tmp + n2 - n1
                if(Nboundall==0)then ! Nboundall>0 means there are intersections with masks, which cannot use contiguous buffers yet.
                   allocate(alldat_loc_in(nnz_loc))
                   call LogMemory(stats, SIZEOF(alldat_loc_in)/1024.0d3)
-                  call element_Zmn_blocklist_user(submats, nr*nc, msh, option, ker, 0, passflag, ptree, stats, alldat_loc_in)
+                  entries_dev = c_associated(ker%gpu_entries) .and. BF_gpu_rankreveal_ok(blocks, option, Nboundall)
+                  call element_Zmn_blocklist_user(submats, nr*nc, msh, option, ker, 0, passflag, ptree, stats, alldat_loc_in, &
+                                                  entries_on_device=entries_dev)
                else
                   call element_Zmn_blocklist_user(submats, nr*nc, msh, option, ker, 0, passflag, ptree, stats)
                endif
+               tph(2) = tph(2) + MPI_Wtime() - n2
             endif
+            tq = MPI_Wtime()
+
+            !>**** The level's rank-reveal on the device: one batch over every
+            !> block, which is what it wants - the entries already sit in one
+            !> contiguous buffer, because element_Zmn_blocklist_user filled
+            !> alldat_loc_in for the whole level.  g_info /= 0 means the device
+            !> declined (no room, or a precision without the butterfly
+            !> backend) and the blocks below take the CPU path unchanged.
+            gpu_id = .false.
+            if (allocated(alldat_loc_in) .and. nr*nc > 0 .and. nnz_loc > 0 .and. level /= level_butterfly + 1) then
+            if (BF_gpu_rankreveal_ok(blocks, option, Nboundall)) then
+               allocate (g_rows(nr*nc), g_cols(nr*nc), g_rank(nr*nc), g_blk(nr*nc))
+               allocate (g_xoff(nr*nc + 1), g_joff(nr*nc + 1))
+               g_xoff(1) = 0
+               g_joff(1) = 0
+               do index_ij = 1, nr*nc
+                  g_rows(index_ij) = size(submats(index_ij)%dat, 1)
+                  g_cols(index_ij) = size(submats(index_ij)%dat, 2)
+                  g_blk(index_ij) = c_loc(submats(index_ij)%dat(1, 1))
+                  g_xoff(index_ij + 1) = g_xoff(index_ij) + int(g_rows(index_ij), 8)*g_cols(index_ij)
+                  g_joff(index_ij + 1) = g_joff(index_ij) + g_cols(index_ij)
+               enddo
+               allocate (g_jpvt(max(g_joff(nr*nc + 1), 1)))
+               allocate (g_x(max(g_xoff(nr*nc + 1), 1_8)))
+               g_trans = 0
+               if (entries_dev) then
+                  call c_bf_gpu_level_id_kept(ker%gpu_entries, nr*nc, g_rows, g_cols, g_blk, g_trans, &
+                                              c_loc(alldat_loc_in(1)), nnz_loc, option%tol_comp, BPACK_SafeUnderflow, &
+                                              g_rank, g_jpvt, c_loc(g_x(1)), g_info)
+               else
+                  call c_bf_gpu_level_id(nr*nc, g_rows, g_cols, g_blk, g_trans, c_loc(alldat_loc_in(1)), &
+                                         nnz_loc, option%tol_comp, BPACK_SafeUnderflow, g_rank, g_jpvt, &
+                                         c_loc(g_x(1)), g_info)
+               endif
+               gpu_id = (g_info == 0)
+            endif
+            endif
+            tph(3) = tph(3) + MPI_Wtime() - tq
+            tq = MPI_Wtime()
 
             if(option%format==3 .and. option%near_para<=0.1d0)option%tol_comp = option%tol_comp/max(1,blocks%level_butterfly/2)
 #ifdef HAVE_OPENMP
-            !$omp parallel do default(shared) private(index_ij,index_i,index_j,index_i_loc,index_j_loc,rank_new1,flops1) reduction(MAX:rank_new) reduction(+:flops)
+            !$omp parallel do default(shared) private(index_ij,index_i,index_j,index_i_loc,index_j_loc,rank_new1,flops1,g_xp) reduction(MAX:rank_new) reduction(+:flops)
 #endif
             do index_ij = 1, nr*nc
                index_i_loc = (index_ij - 1)/nc + 1
                index_j_loc = mod(index_ij - 1, nc) + 1
                index_i = (index_i_loc - 1)*inc_r + idx_r
                index_j = (index_j_loc - 1)*inc_c + idx_c
-               call BF_compress_NlogN_oneblock_R_rankreveal(submats,blocks, option, stats, msh, ker, ptree, index_i, index_j, index_ij,level, rank_new1, flops1)
+               if (gpu_id) then
+                  call Array1DtoPointer2D(g_x(g_xoff(index_ij) + 1:g_xoff(index_ij + 1)), g_xp, &
+                                          g_rows(index_ij), g_cols(index_ij))
+                  call BF_compress_NlogN_oneblock_R_rankreveal(submats,blocks, option, stats, msh, ker, ptree, index_i, index_j, index_ij,level, rank_new1, flops1, &
+                       xdat=g_xp, jpvt_in=g_jpvt(g_joff(index_ij) + 1:g_joff(index_ij + 1)), rank_in=g_rank(index_ij))
+               else
+                  call BF_compress_NlogN_oneblock_R_rankreveal(submats,blocks, option, stats, msh, ker, ptree, index_i, index_j, index_ij,level, rank_new1, flops1)
+               endif
                rank_new = MAX(rank_new, rank_new1)
                flops =flops+flops1
             enddo
 #ifdef HAVE_OPENMP
             !$omp end parallel do
 #endif
+            tph(4) = tph(4) + MPI_Wtime() - tq
+            tq = MPI_Wtime()
             if(option%format==3 .and. option%near_para<=0.1d0)option%tol_comp = option%tol_comp*max(1,blocks%level_butterfly/2)
 
 
@@ -225,10 +291,19 @@ contains
                call LogMemory(stats, -SIZEOF(alldat_loc_in)/1024.0d3)
                deallocate(alldat_loc_in)
             endif
+            if(allocated(g_rows))deallocate(g_rows, g_cols, g_rank, g_blk, g_xoff, g_joff, g_jpvt, g_x)
 
+            !>**** the adaptive tree sampler (forwardN15flag 3) makes a
+            !> data-dependent number of rounds per rank, so a rank that has
+            !> finished its own blocks may only leave the level once every
+            !> rank is done requesting (myflag 2): waiting at a common sync
+            !> point (myflag 1) lets it out while a peer still samples, and
+            !> the two then deadlock between a round and the level-end
+            !> collectives.  The fixed-round paths keep myflag 1.
+            myflag_drain = merge(2, 1, option%forwardN15flag == 3)
             passflag = 0
-            do while (passflag == 0)
-               call element_Zmn_blocklist_user(submats_dummy, 0, msh, option, ker, 1, passflag, ptree, stats)
+            do while (passflag < myflag_drain)
+               call element_Zmn_blocklist_user(submats_dummy, 0, msh, option, ker, myflag_drain, passflag, ptree, stats)
             enddo
 
             if (level /= level_butterfly + 1) then
@@ -246,6 +321,7 @@ contains
             endif
             endif
             stats%Flop_Fill = stats%Flop_Fill + flops
+            tph(5) = tph(5) + MPI_Wtime() - tq
          enddo
 
          level_final = level_half + 1
@@ -294,30 +370,65 @@ contains
                submats(index_ij)%nr=0
                submats(index_ij)%nc=0
             enddo
-            nnz_loc=0
-            do index_ij = 1, nr*nc
-               index_j_loc = (index_ij - 1)/nr + 1
-               index_i_loc = mod(index_ij - 1, nr) + 1
-               index_i = (index_i_loc - 1)*inc_r + idx_r
-               index_j = (index_j_loc - 1)*inc_c + idx_c
-               call BF_compress_NlogN_oneblock_C_sample(submats,blocks, boundary_map, Nboundall, Ninadmissible, groupm_start, option, stats, msh, ker, ptree, index_i, index_j, index_ij, level, level_final, nnz_loc)
-            enddo
-            ! !$omp end parallel do
+            call sample_level('C', nnz_loc, flops1)
             n2 = MPI_Wtime()
+            tph(1) = tph(1) + n2 - n1
             ! time_tmp = time_tmp + n2 - n1
+            entries_dev = .false.
             if(Nboundall==0)then ! Nboundall>0 means there are intersections with masks, which cannot use contiguous buffers yet.
                allocate(alldat_loc_in(nnz_loc))
                call LogMemory(stats, SIZEOF(alldat_loc_in)/1024.0d3)
-               call element_Zmn_blocklist_user(submats, nr*nc, msh, option, ker, 0, passflag, ptree, stats, alldat_loc_in)
+               entries_dev = level /= level_final .and. c_associated(ker%gpu_entries) .and. &
+                             BF_gpu_rankreveal_ok(blocks, option, Nboundall)
+               call element_Zmn_blocklist_user(submats, nr*nc, msh, option, ker, 0, passflag, ptree, stats, alldat_loc_in, &
+                                               entries_on_device=entries_dev)
             else
                call element_Zmn_blocklist_user(submats, nr*nc, msh, option, ker, 0, passflag, ptree, stats)
             endif
+            tph(2) = tph(2) + MPI_Wtime() - n2
+            tq = MPI_Wtime()
 
             rank_new = 0
             flops = 0
+            !>**** the level's rank-reveal on the device, as in the 'R' half
+            !> above; this half factorizes the transposed panel, which is what
+            !> the 1 says.  The level that ends the half inherits its skeleton
+            !> and does no algebra, so it stays on the host.
+            gpu_id = .false.
+            if (allocated(alldat_loc_in) .and. nr*nc > 0 .and. nnz_loc > 0 .and. level /= level_final) then
+            if (BF_gpu_rankreveal_ok(blocks, option, Nboundall)) then
+               allocate (g_rows(nr*nc), g_cols(nr*nc), g_rank(nr*nc), g_blk(nr*nc))
+               allocate (g_xoff(nr*nc + 1), g_joff(nr*nc + 1))
+               g_xoff(1) = 0
+               g_joff(1) = 0
+               do index_ij = 1, nr*nc
+                  g_rows(index_ij) = size(submats(index_ij)%dat, 1)
+                  g_cols(index_ij) = size(submats(index_ij)%dat, 2)
+                  g_blk(index_ij) = c_loc(submats(index_ij)%dat(1, 1))
+                  g_xoff(index_ij + 1) = g_xoff(index_ij) + int(g_rows(index_ij), 8)*g_cols(index_ij)
+                  ! transposed: the pivots run over the panel's rows
+                  g_joff(index_ij + 1) = g_joff(index_ij) + g_rows(index_ij)
+               enddo
+               allocate (g_jpvt(max(g_joff(nr*nc + 1), 1)))
+               allocate (g_x(max(g_xoff(nr*nc + 1), 1_8)))
+               g_trans = 1
+               if (entries_dev) then
+                  call c_bf_gpu_level_id_kept(ker%gpu_entries, nr*nc, g_rows, g_cols, g_blk, g_trans, &
+                                              c_loc(alldat_loc_in(1)), nnz_loc, option%tol_comp, BPACK_SafeUnderflow, &
+                                              g_rank, g_jpvt, c_loc(g_x(1)), g_info)
+               else
+                  call c_bf_gpu_level_id(nr*nc, g_rows, g_cols, g_blk, g_trans, c_loc(alldat_loc_in(1)), &
+                                         nnz_loc, option%tol_comp, BPACK_SafeUnderflow, g_rank, g_jpvt, &
+                                         c_loc(g_x(1)), g_info)
+               endif
+               gpu_id = (g_info == 0)
+            endif
+            endif
+            tph(3) = tph(3) + MPI_Wtime() - tq
+            tq = MPI_Wtime()
             if(option%format==3 .and. option%near_para<=0.1d0)option%tol_comp = option%tol_comp/max(1,blocks%level_butterfly/2)
 #ifdef HAVE_OPENMP
-            !$omp parallel do default(shared) private(index_ij,index_i,index_j,index_j_loc,index_i_loc,rank_new1,flops1) reduction(MAX:rank_new) reduction(+:flops)
+            !$omp parallel do default(shared) private(index_ij,index_i,index_j,index_j_loc,index_i_loc,rank_new1,flops1,g_xp) reduction(MAX:rank_new) reduction(+:flops)
 #endif
             do index_ij = 1, nr*nc
                index_j_loc = (index_ij - 1)/nr + 1
@@ -325,7 +436,15 @@ contains
                index_i = (index_i_loc - 1)*inc_r + idx_r
                index_j = (index_j_loc - 1)*inc_c + idx_c
 
-               call BF_compress_NlogN_oneblock_C_rankreveal(submats, blocks, boundary_map, Nboundall, Ninadmissible, groupm_start, option, stats, msh, ker, ptree, index_i, index_j, index_ij, level, level_final, rank_new1, flops1)
+               if (gpu_id) then
+                  ! the device's X is (cols x rows) here, the transposed shape
+                  call Array1DtoPointer2D(g_x(g_xoff(index_ij) + 1:g_xoff(index_ij + 1)), g_xp, &
+                                          g_cols(index_ij), g_rows(index_ij))
+                  call BF_compress_NlogN_oneblock_C_rankreveal(submats, blocks, boundary_map, Nboundall, Ninadmissible, groupm_start, option, stats, msh, ker, ptree, index_i, index_j, index_ij, level, level_final, rank_new1, flops1, &
+                       xdat=g_xp, jpvt_in=g_jpvt(g_joff(index_ij) + 1:g_joff(index_ij + 1)), rank_in=g_rank(index_ij))
+               else
+                  call BF_compress_NlogN_oneblock_C_rankreveal(submats, blocks, boundary_map, Nboundall, Ninadmissible, groupm_start, option, stats, msh, ker, ptree, index_i, index_j, index_ij, level, level_final, rank_new1, flops1)
+               endif
                rank_new = MAX(rank_new, rank_new1)
                flops = flops+flops1
 
@@ -333,6 +452,8 @@ contains
 #ifdef HAVE_OPENMP
             !$omp end parallel do
 #endif
+            tph(4) = tph(4) + MPI_Wtime() - tq
+            tq = MPI_Wtime()
             if(option%format==3 .and. option%near_para<=0.1d0)option%tol_comp = option%tol_comp*max(1,blocks%level_butterfly/2)
             do index_ij = 1, nr*nc
                if(Nboundall>0)then
@@ -350,6 +471,7 @@ contains
                call LogMemory(stats, -SIZEOF(alldat_loc_in)/1024.0d3)
                deallocate(alldat_loc_in)
             endif
+            if(allocated(g_rows))deallocate(g_rows, g_cols, g_rank, g_blk, g_xoff, g_joff, g_jpvt, g_x)
 
             passflag = 0
             do while (passflag == 0)
@@ -366,6 +488,7 @@ contains
             endif
             endif
             stats%Flop_Fill = stats%Flop_Fill + flops
+            tph(5) = tph(5) + MPI_Wtime() - tq
          enddo
 
       endif
@@ -397,7 +520,120 @@ contains
 
       call BF_ComputeMemory(blocks, Memory)
       call BF_get_rank(blocks, ptree)
+      if (c_bpack_env_trace('phase'//c_null_char) /= 0 .and. ptree%MyID == ptree%pgrp(blocks%pgno)%head) &
+         write (*, '(A,5Es11.3)') ' BF_compress_NlogN (s): sample, entries, device rank-reveal, placement, level end', tph
       return
+
+   contains
+
+      !>**** One level's samples: the rows and columns each local block's
+      !> entries are taken at.  The blocks are independent, so they run as
+      !> tasks, of the team already running when there is one (STRUMPACK
+      !> factors a front on one thread of its team while the others wait at
+      !> its barrier, where a nested parallel do would get a single thread),
+      !> else of a team made here.  Masked blocks (Nboundall > 0) log memory
+      !> into stats, so they stay on the encountering thread.  nnz and flops
+      !> are summed in block order, as the serial loop summed them.
+      subroutine sample_level(half, nnz_level, flops_level)
+         character, intent(in) :: half
+         integer*8, intent(out) :: nnz_level
+         real(kind=8), intent(out) :: flops_level
+         integer*8, allocatable :: nnz_blk(:)
+         real(kind=8), allocatable :: flops_blk(:)
+         integer :: b
+         logical :: staged
+
+         allocate (nnz_blk(nr*nc), flops_blk(nr*nc))
+         nnz_blk = 0
+         flops_blk = 0
+         !>**** a distributed64 matrix's knn lists, which the tasks read (BPACK_knn_lookup), are
+         !> fetched here, for all of the level's local blocks at once
+         staged = option%knn > 0 .and. msh%distributed64
+         if (staged) call stage_knn(half)
+#ifdef HAVE_OPENMP
+         if (omp_in_parallel()) then
+            call sample_blocks(half, nnz_blk, flops_blk)
+         else
+            !$omp parallel default(shared)
+            !$omp single
+            call sample_blocks(half, nnz_blk, flops_blk)
+            !$omp end single
+            !$omp end parallel
+         endif
+#else
+         call sample_blocks(half, nnz_blk, flops_blk)
+#endif
+         if (staged) call BPACK_knn_release(msh)
+         nnz_level = 0
+         flops_level = 0
+         do b = 1, nr*nc
+            nnz_level = nnz_level + nnz_blk(b)
+            flops_level = flops_level + flops_blk(b)
+         enddo
+         deallocate (nnz_blk, flops_blk)
+      end subroutine sample_level
+
+      subroutine sample_blocks(half, nnz_blk, flops_blk)
+         character, intent(in) :: half
+         integer*8 :: nnz_blk(:)
+         real(kind=8) :: flops_blk(:)
+         integer :: b, bi, bj, gi, gj
+
+#ifdef HAVE_OPENMP
+         !$omp taskloop default(shared) private(b, bi, bj, gi, gj) if(Nboundall == 0)
+#endif
+         do b = 1, nr*nc
+            if (half == 'R') then
+               bi = (b - 1)/nc + 1
+               bj = mod(b - 1, nc) + 1
+            else
+               bj = (b - 1)/nr + 1
+               bi = mod(b - 1, nr) + 1
+            endif
+            gi = (bi - 1)*inc_r + idx_r
+            gj = (bj - 1)*inc_c + idx_c
+            if (half == 'R') then
+               call BF_compress_NlogN_oneblock_R_sample(submats, blocks, boundary_map, Nboundall, Ninadmissible, groupm_start, option, stats, msh, ker, ptree, &
+                                                        gi, gj, b, level, nnz_blk(b), flops_blk(b))
+            else
+               call BF_compress_NlogN_oneblock_C_sample(submats, blocks, boundary_map, Nboundall, Ninadmissible, groupm_start, option, stats, msh, ker, ptree, &
+                                                        gi, gj, b, level, level_final, nnz_blk(b))
+            endif
+         enddo
+#ifdef HAVE_OPENMP
+         !$omp end taskloop
+#endif
+      end subroutine sample_blocks
+
+      !>**** sample_level's staging: the points whose lists the level's local blocks read (each
+      !> block's BF_knn_R_edges or BF_knn_C_edges), counted, then listed
+      subroutine stage_knn(half)
+         character, intent(in) :: half
+         integer, allocatable :: kall(:), ke(:)
+         integer :: bi, bj, gi, gj, ne, total, pass
+
+         total = 0
+         do pass = 1, 2
+            if (pass == 2) allocate (kall(max(total, 1)))
+            total = 0
+            do bi = 1, nr
+               do bj = 1, nc
+                  gi = (bi - 1)*inc_r + idx_r
+                  gj = (bj - 1)*inc_c + idx_c
+                  if (half == 'R') then
+                     call BF_knn_R_edges(blocks, msh, gi, gj, level, ke, ne)
+                  else
+                     call BF_knn_C_edges(blocks, msh, gi, gj, level, ke, ne)
+                  endif
+                  if (pass == 2 .and. ne > 0) kall(total + 1:total + ne) = ke(1:ne)
+                  total = total + ne
+                  deallocate (ke)
+               enddo
+            enddo
+         enddo
+         call BPACK_knn_stage(msh, option, total, kall)
+         deallocate (kall)
+      end subroutine stage_knn
 
    end subroutine BF_compress_NlogN
 
@@ -437,7 +673,7 @@ contains
       type(proctree)::ptree
 
       integer, allocatable:: select_row(:), select_row_tmp(:), select_column(:), column_pivot(:), row_pivot(:)
-      integer, allocatable:: select_row_rr(:), select_column_rr(:), order(:)
+      integer, allocatable:: select_row_rr(:), select_column_rr(:), order(:), nnr(:, :)
       DT, allocatable:: UU(:, :), VV(:, :), matrix_little(:, :), matrix_little_inv(:, :), matrix_U(:, :), matrix_V(:, :), matrix_V_tmp(:, :), matrix_tmp(:, :), matrix_little_cc(:, :), core(:, :), core_tmp(:, :), core_tmp1(:, :), tau(:)
 
       integer, allocatable::jpvt(:)
@@ -579,6 +815,10 @@ contains
                deallocate(submats(index_ij)%rows)
                deallocate(submats(index_ij)%cols)
             endif
+            if(allocated(submats(index_ij)%masks))then
+               call LogMemory(stats, -SIZEOF(submats(index_ij)%masks)/1024.0d3)
+               deallocate(submats(index_ij)%masks)
+            endif
 
             if(treequant(index_ij)%top <=treequant(index_ij)%tail)then
                ! Pop next frame in stack
@@ -618,17 +858,19 @@ contains
                   rankmax_r=0
                   ! if(option%knn>0 .and. depth==0)then
                   if(depth==0)then
-                     if (level /= level_butterfly + 1) then
+                     if (level /= level_butterfly + 1 .and. option%knn > 0) then
                      ! call linspaceI(1, nrow, rankmax_r1, select_row(1:rankmax_r1))
+                     allocate (nnr(ncol, option%knn))
+                     call BPACK_knn_fetch(msh, option, ncol, treequant(index_ij)%skel_cols, nnr)
                      do j = 1, ncol
-                        edge_n = treequant(index_ij)%skel_cols(j)
                         do jjj = 1, option%knn
-                        if (msh%nns(edge_n, jjj) >= treequant(index_ij)%header_m .and. msh%nns(edge_n, jjj) <= treequant(index_ij)%header_m + treequant(index_ij)%M -1) then
+                        if (nnr(j, jjj) >= treequant(index_ij)%header_m .and. nnr(j, jjj) <= treequant(index_ij)%header_m + treequant(index_ij)%M -1) then
                            rankmax_r1 = rankmax_r1 + 1
-                           select_row(rankmax_r1) = msh%nns(edge_n, jjj) + 1 - treequant(index_ij)%header_m
+                           select_row(rankmax_r1) = nnr(j, jjj) + 1 - treequant(index_ij)%header_m
                         endif
                         enddo
                      enddo
+                     deallocate (nnr)
                      endif
                      call remove_dup_int(select_row, rankmax_r1, rankmax_r)
                      do i = 1, rankmax_r
@@ -1232,6 +1474,93 @@ contains
 
 
 
+   !>**** The columns (tree indices) whose nearest neighbours BF_compress_NlogN_oneblock_R_sample takes
+   !> as candidate rows of block (index_i, index_j) at level (option%knn > 0): the block's columns at
+   !> level 0, else its two children's skeleton columns of level - 1; none at level_butterfly + 1.
+   !> BF_compress_NlogN's staging (sample_level) lists the same ones before its tasks.
+   subroutine BF_knn_R_edges(blocks, msh, index_i, index_j, level, edges, n)
+      implicit none
+      type(matrixblock)::blocks
+      type(mesh)::msh
+      integer index_i, index_j, level, n
+      integer, allocatable :: edges(:)
+      integer level_butterfly, group_n, header_n, header_n2, index_ii, index_jj, index_ii_loc, index_jj_loc, nn1, nn2, j
+
+      n = 0
+      level_butterfly = blocks%level_butterfly
+      if (level == level_butterfly + 1) then
+         allocate (edges(0))
+         return
+      endif
+      group_n = blocks%col_group*2**(level_butterfly - level) - 1 + index_j
+      header_n = msh%basis_group(group_n)%head
+      if (level == 0) then
+         n = msh%basis_group(group_n)%tail - msh%basis_group(group_n)%head + 1
+         allocate (edges(n))
+         do j = 1, n
+            edges(j) = header_n + j - 1
+         enddo
+      else
+         header_n2 = msh%basis_group(2*group_n + 1)%head
+         index_ii = int((index_i + 1)/2); index_jj = 2*index_j - 1
+         index_ii_loc = (index_ii - blocks%ButterflySkel(level - 1)%idx_r)/blocks%ButterflySkel(level - 1)%inc_r + 1
+         index_jj_loc = (index_jj - blocks%ButterflySkel(level - 1)%idx_c)/blocks%ButterflySkel(level - 1)%inc_c + 1
+         nn1 = size(blocks%ButterflySkel(level - 1)%inds(index_ii_loc, index_jj_loc)%array, 1)
+         nn2 = size(blocks%ButterflySkel(level - 1)%inds(index_ii_loc, index_jj_loc + 1)%array, 1)
+         n = nn1 + nn2
+         allocate (edges(n))
+         do j = 1, nn1
+            edges(j) = blocks%ButterflySkel(level - 1)%inds(index_ii_loc, index_jj_loc)%array(j) + header_n - 1
+         enddo
+         do j = 1, nn2
+            edges(nn1 + j) = blocks%ButterflySkel(level - 1)%inds(index_ii_loc, index_jj_loc + 1)%array(j) + header_n2 - 1
+         enddo
+      endif
+   end subroutine BF_knn_R_edges
+
+   !>**** The rows whose nearest neighbours BF_compress_NlogN_oneblock_C_sample takes as candidate
+   !> columns of block (index_i, index_j) at level (option%knn > 0): the block's rows at
+   !> level_butterfly + 1, else its two children's skeleton rows of level + 1; none at level 0
+   subroutine BF_knn_C_edges(blocks, msh, index_i, index_j, level, edges, n)
+      implicit none
+      type(matrixblock)::blocks
+      type(mesh)::msh
+      integer index_i, index_j, level, n
+      integer, allocatable :: edges(:)
+      integer level_butterfly, group_m, header_m, header_m2, index_ii, index_jj, index_ii_loc, index_jj_loc, mm1, mm2, i
+
+      n = 0
+      level_butterfly = blocks%level_butterfly
+      if (level == 0) then
+         allocate (edges(0))
+         return
+      endif
+      group_m = blocks%row_group*2**(level - 1) - 1 + index_i
+      header_m = msh%basis_group(group_m)%head
+      if (level == level_butterfly + 1) then
+         n = msh%basis_group(group_m)%tail - msh%basis_group(group_m)%head + 1
+         allocate (edges(n))
+         do i = 1, n
+            edges(i) = header_m + i - 1
+         enddo
+      else
+         header_m2 = msh%basis_group(2*group_m + 1)%head
+         index_jj = int((index_j + 1)/2); index_ii = 2*index_i - 1
+         index_ii_loc = (index_ii - blocks%ButterflySkel(level + 1)%idx_r)/blocks%ButterflySkel(level + 1)%inc_r + 1
+         index_jj_loc = (index_jj - blocks%ButterflySkel(level + 1)%idx_c)/blocks%ButterflySkel(level + 1)%inc_c + 1
+         mm1 = size(blocks%ButterflySkel(level + 1)%inds(index_ii_loc, index_jj_loc)%array, 1)
+         mm2 = size(blocks%ButterflySkel(level + 1)%inds(index_ii_loc + 1, index_jj_loc)%array, 1)
+         n = mm1 + mm2
+         allocate (edges(n))
+         do i = 1, mm1
+            edges(i) = blocks%ButterflySkel(level + 1)%inds(index_ii_loc, index_jj_loc)%array(i) + header_m - 1
+         enddo
+         do i = 1, mm2
+            edges(mm1 + i) = blocks%ButterflySkel(level + 1)%inds(index_ii_loc + 1, index_jj_loc)%array(i) + header_m2 - 1
+         enddo
+      endif
+   end subroutine BF_knn_C_edges
+
    subroutine BF_compress_NlogN_oneblock_R_sample(submats, blocks, boundary_map, Nboundall,Ninadmissible, groupm_start, option, stats, msh, ker, ptree, index_i, index_j, index_ij, level, nnz_loc, flops)
 
 
@@ -1263,6 +1592,8 @@ contains
 
       integer, allocatable::jpvt(:)
       integer Nlayer, passflag, levelm, nrow, ncol,rank_new
+      integer, allocatable :: edges(:), nnr(:, :)
+      integer nbr, lo, hi
 
       integer, allocatable :: rankmax_for_butterfly(:), rankmin_for_butterfly(:), mrange(:), nrange(:), mrange1(:), nrange1(:), mmap(:), nmap(:)
       real(kind=8)::n2, n1,overrate
@@ -1324,27 +1655,28 @@ contains
       header_m = msh%basis_group(group_m)%head
       header_n = msh%basis_group(group_n)%head
       if (2*group_n + 1 <= size(msh%basis_group, 1)) header_n2 = msh%basis_group(2*group_n + 1)%head
-      if (level /= level_butterfly + 1) then
-      do j = 1, nn
-         if (level == 0) then
-            edge_n = header_n + j - 1
-         elseif (level < level_butterfly + 1) then
-            if (j <= nn1) then
-               edge_n = blocks%ButterflySkel(level - 1)%inds(index_ii_loc, index_jj_loc)%array(j) + header_n - 1
-            else
-               edge_n = blocks%ButterflySkel(level - 1)%inds(index_ii_loc, index_jj_loc + 1)%array(j - nn1) + header_n2 - 1
+      if (level /= level_butterfly + 1 .and. option%knn > 0) then
+      call BF_knn_R_edges(blocks, msh, index_i, index_j, level, edges, nbr)
+      call assert(nbr == nn, 'BF_compress_NlogN_oneblock_R_sample: knn edges differ from the columns')
+      allocate (nnr(nn, option%knn))
+      call BPACK_knn_lookup(msh, option, nn, edges, nnr)
+      !>**** neighbour by neighbour: the lists are (nn, knn), so this reads down
+      !> their columns; the candidates' order is free, as remove_dup_int_range sorts
+      lo = msh%basis_group(group_m)%head
+      hi = msh%basis_group(group_m)%tail
+      do jjj = 1, option%knn
+         do j = 1, nn
+            nbr = nnr(j, jjj)
+            if (nbr >= lo .and. nbr <= hi) then
+               rankmax_r1 = rankmax_r1 + 1
+               select_row(rankmax_r1) = nbr + 1 - header_m
             endif
-         endif
-         do jjj = 1, option%knn
-         if (msh%nns(edge_n, jjj) >= msh%basis_group(group_m)%head .and. msh%nns(edge_n, jjj) <= msh%basis_group(group_m)%tail) then
-            rankmax_r1 = rankmax_r1 + 1
-            select_row(rankmax_r1) = msh%nns(edge_n, jjj) + 1 - header_m
-         endif
          enddo
       enddo
+      deallocate (edges, nnr)
       endif
 
-      call remove_dup_int(select_row, rankmax_r1, rankmax_r)
+      call remove_dup_int_range(select_row, rankmax_r1, rankmax_r, mm)
 
       if (level == 0) then
 
@@ -1818,7 +2150,7 @@ contains
 
 
 
-   subroutine BF_compress_NlogN_oneblock_R_rankreveal(submats, blocks, option, stats, msh, ker, ptree, index_i, index_j, index_ij, level, rank_new, flops)
+   subroutine BF_compress_NlogN_oneblock_R_rankreveal(submats, blocks, option, stats, msh, ker, ptree, index_i, index_j, index_ij, level, rank_new, flops, xdat, jpvt_in, rank_in)
 
 
       implicit none
@@ -1845,6 +2177,10 @@ contains
 
       integer, allocatable::jpvt(:)
       integer Nlayer, passflag, levelm, nrow, ncol
+      !>**** the device's rank-reveal of this block, when bf_gpu did it
+      DT, optional :: xdat(:, :)
+      integer, optional :: jpvt_in(:)
+      integer, optional :: rank_in
 
       integer, allocatable :: rankmax_for_butterfly(:), rankmin_for_butterfly(:), mrange(:), nrange(:), mrange1(:), nrange1(:), mmap(:), nmap(:)
       real(kind=8)::n2, n1,overrate
@@ -1885,32 +2221,52 @@ contains
       enddo
 
       rankmax_r = size(submats(index_ij)%dat,1)
+
+      !>**** The rank-reveal, which level 0 and the interior levels share;
+      !> level level_butterfly+1 stores its panel as it stands.  It leaves
+      !> dat(1:rank_new, 1:nn) holding X with A ~ A(:, jpvt(1:rank_new)) X, and
+      !> the placement below is the only thing that differs between levels.
+      !> With xdat/jpvt_in/rank_in present the device already did it
+      !> (GPU_BACKEND/bf_gpu) and its values are taken, so there is one copy of
+      !> the placement and of the skeleton mapping rather than two.
+      if (level /= level_butterfly + 1) then
+         allocate (jpvt(max(rankmax_c, rankmax_r)))
+         jpvt = 0
+         if (present(rank_in)) then
+            !>**** the device factorized the panel as the caller found it, so
+            !> its column count has to be the nn used here; a mismatch would
+            !> silently reveal the rank of a different matrix
+            call BPACK_require(size(xdat, 2) == nn .and. size(xdat, 1) == rankmax_r, &
+                               'bf_gpu rank-reveal: the panel shape differs from the block''s')
+            rank_new = rank_in
+            jpvt(1:rank_new) = jpvt_in(1:rank_new)
+            submats(index_ij)%dat(1:rank_new, 1:nn) = xdat(1:rank_new, 1:nn)
+         else
+            allocate (core(rankmax_r, rankmax_c))
+            do j = 1, rankmax_c
+               core(:, j) = submats(index_ij)%dat(:, select_column(j))
+            enddo
+            allocate (tau(max(rankmax_c, rankmax_r)))
+            call geqp3modf90(core, jpvt, tau, option%tol_comp, BPACK_SafeUnderflow, rank_new, flop=flop)
+            flops = flops + flop
+            if (rank_new > 0) then
+               call un_or_mqrf90(core, tau, submats(index_ij)%dat, 'L', 'C', rankmax_r, nn, rank_new, flop=flop)
+               flops = flops + flop
+               call trsmf90(core, submats(index_ij)%dat, 'L', 'U', 'N', 'N', rank_new, nn, flop=flop)
+               flops = flops + flop
+            else
+               rank_new = 1
+               jpvt(1) = 1
+               submats(index_ij)%dat = 0
+            endif
+         endif
+      endif
+
       if (level == 0) then
 
          header_m = msh%basis_group(group_m)%head
          header_n = msh%basis_group(group_n)%head
 
-         allocate (core(rankmax_r, rankmax_c))
-         do j = 1, rankmax_c
-            core(:, j) = submats(index_ij)%dat(:, select_column(j))
-         enddo
-
-         allocate (jpvt(max(rankmax_c, rankmax_r)))
-         allocate (tau(max(rankmax_c, rankmax_r)))
-         jpvt = 0
-         call geqp3modf90(core, jpvt, tau, option%tol_comp, BPACK_SafeUnderflow, rank_new, flop=flop)
-         flops = flops + flop
-
-         if (rank_new > 0) then
-            call un_or_mqrf90(core, tau, submats(index_ij)%dat, 'L', 'C', rankmax_r, nn, rank_new, flop=flop)
-            flops = flops + flop
-            call trsmf90(core, submats(index_ij)%dat, 'L', 'U', 'N', 'N', rank_new, nn, flop=flop)
-            flops = flops + flop
-         else
-            rank_new = 1
-            jpvt(1) = 1
-            submats(index_ij)%dat = 0
-         endif
 
          index_j_loc_k = (index_j - blocks%ButterflyV%idx)/blocks%ButterflyV%inc + 1
          allocate (blocks%ButterflyV%blocks(index_j_loc_k)%matrix(nn, rank_new))
@@ -1938,27 +2294,6 @@ contains
          header_n2 = msh%basis_group(2*group_n + 1)%head
          nnn1 = msh%basis_group(2*group_n)%tail - msh%basis_group(2*group_n)%head + 1
 
-         allocate (core(rankmax_r, rankmax_c))
-         do j = 1, rankmax_c
-            core(:, j) = submats(index_ij)%dat(:, select_column(j))
-         enddo
-
-         allocate (jpvt(max(rankmax_c, rankmax_r)))
-         allocate (tau(max(rankmax_c, rankmax_r)))
-         jpvt = 0
-         call geqp3modf90(core, jpvt, tau, option%tol_comp, BPACK_SafeUnderflow, rank_new, flop=flop)
-         flops = flops + flop
-
-         if (rank_new > 0) then
-            call un_or_mqrf90(core, tau, submats(index_ij)%dat, 'L', 'C', rankmax_r, nn, rank_new, flop=flop)
-            flops = flops + flop
-            call trsmf90(core, submats(index_ij)%dat, 'L', 'U', 'N', 'N', rank_new, nn, flop=flop)
-            flops = flops + flop
-         else
-            rank_new = 1
-            jpvt(1) = 1
-            submats(index_ij)%dat = 0
-         endif
 
          allocate (blocks%ButterflyKerl(level)%blocks(index_i_loc_k, index_j_loc_k)%matrix(rank_new, nn1))
          allocate (blocks%ButterflyKerl(level)%blocks(index_i_loc_k, index_j_loc_k + 1)%matrix(rank_new, nn2))
@@ -1988,7 +2323,6 @@ contains
       if (allocated(select_column)) deallocate (select_column)
 
    end subroutine BF_compress_NlogN_oneblock_R_rankreveal
-
 
 
 
@@ -3547,6 +3881,8 @@ do i_dim = 1,dims_row(dim)
 
       integer, allocatable::jpvt(:)
       integer Nlayer, levelm, group_m_mid, group_n_mid, idxstart, idxend, nrow, ncol
+      integer, allocatable :: edges(:), nnr(:, :)
+      integer nbr, lo, hi
       integer, allocatable :: rankmax_for_butterfly(:), rankmin_for_butterfly(:), mrange(:), nrange(:), mrange1(:), nrange1(:), mmap(:), nmap(:)
       integer::passflag = 0
       real(kind=8)::n2, n1,overrate
@@ -3610,28 +3946,28 @@ do i_dim = 1,dims_row(dim)
       header_m = msh%basis_group(group_m)%head
       header_n = msh%basis_group(group_n)%head
       if (2*group_m + 1 <= size(msh%basis_group, 1)) header_m2 = msh%basis_group(2*group_m + 1)%head
-      if (level /= 0) then
-      do i = 1, mm
-         if (level == level_butterfly + 1) then
-            edge_m = header_m + i - 1
-         elseif (level > 0) then
-            if (i <= mm1) then
-               edge_m = blocks%ButterflySkel(level + 1)%inds(index_ii_loc, index_jj_loc)%array(i) + header_m - 1
-            else
-               edge_m = blocks%ButterflySkel(level + 1)%inds(index_ii_loc + 1, index_jj_loc)%array(i - mm1) + header_m2 - 1
+      if (level /= 0 .and. option%knn > 0) then
+      call BF_knn_C_edges(blocks, msh, index_i, index_j, level, edges, nbr)
+      call assert(nbr == mm, 'BF_compress_NlogN_oneblock_C_sample: knn edges differ from the rows')
+      allocate (nnr(mm, option%knn))
+      call BPACK_knn_lookup(msh, option, mm, edges, nnr)
+      !>**** neighbour by neighbour, as in BF_compress_NlogN_oneblock_R_sample
+      lo = msh%basis_group(group_n)%head
+      hi = msh%basis_group(group_n)%tail
+      do iii = 1, option%knn
+         do i = 1, mm
+            nbr = nnr(i, iii)
+            if (nbr >= lo .and. nbr <= hi) then
+               rankmax_c1 = rankmax_c1 + 1
+               select_column(rankmax_c1) = nbr + 1 - header_n
             endif
-         endif
-         do iii = 1, option%knn
-         if (msh%nns(edge_m, iii) >= msh%basis_group(group_n)%head .and. msh%nns(edge_m, iii) <= msh%basis_group(group_n)%tail) then
-            rankmax_c1 = rankmax_c1 + 1
-            select_column(rankmax_c1) = msh%nns(edge_m, iii) + 1 - header_n
-         endif
          enddo
       enddo
+      deallocate (edges, nnr)
       endif
 
 
-      call remove_dup_int(select_column, rankmax_c1, rankmax_c)
+      call remove_dup_int_range(select_column, rankmax_c1, rankmax_c, nn)
 
       if (level == level_butterfly + 1) then
          header_m = msh%basis_group(group_m)%head
@@ -3889,7 +4225,7 @@ do i_dim = 1,dims_row(dim)
       if (allocated(select_column)) deallocate (select_column)
    end subroutine BF_compress_NlogN_oneblock_C_sample
 
-   subroutine BF_compress_NlogN_oneblock_C_rankreveal(submats, blocks, boundary_map, Nboundall, Ninadmissible, groupm_start, option, stats, msh, ker, ptree, index_i, index_j, index_ij, level, level_final, rank_new,flops)
+   subroutine BF_compress_NlogN_oneblock_C_rankreveal(submats, blocks, boundary_map, Nboundall, Ninadmissible, groupm_start, option, stats, msh, ker, ptree, index_i, index_j, index_ij, level, level_final, rank_new,flops, xdat, jpvt_in, rank_in)
 
 
       implicit none
@@ -3919,6 +4255,10 @@ do i_dim = 1,dims_row(dim)
       DT, allocatable:: UU(:, :), VV(:, :), matrix_little(:, :), matrix_little_inv(:, :), matrix_U(:, :), matrix_V(:, :), matrix_V_tmp(:, :), matrix_tmp(:, :), matrix_little_cc(:, :), core(:, :), core_tmp(:, :), core_tmp1(:, :), tau(:)
 
       integer, allocatable::jpvt(:)
+      !>**** the device's rank-reveal of this block, when bf_gpu did it
+      DT, optional :: xdat(:, :)
+      integer, optional :: jpvt_in(:)
+      integer, optional :: rank_in
       integer Nlayer, levelm, group_m_mid, group_n_mid, idxstart, idxend, nrow, ncol
       integer, allocatable :: rankmax_for_butterfly(:), rankmin_for_butterfly(:), mrange(:), nrange(:), mrange1(:), nrange1(:), mmap(:), nmap(:)
       integer::passflag = 0
@@ -3960,25 +4300,33 @@ do i_dim = 1,dims_row(dim)
          select_row(i) = i
       enddo
 
-      if (level == level_butterfly + 1) then
-         if (level == level_final) then
-            index_i_loc_k = (index_i - blocks%ButterflyU%idx)/blocks%ButterflyU%inc + 1
-            mm = size(submats(index_ij)%dat,1)
-            rank_new = size(submats(index_ij)%dat,2)
-            allocate (blocks%ButterflyU%blocks(index_i_loc_k)%matrix(mm, rank_new))
-            blocks%ButterflyU%blocks(index_i_loc_k)%matrix = submats(index_ij)%dat
-
+      !>**** The rank-reveal, which every level but the one ending this half
+      !> shares; at level_final the skeleton is inherited and the panel is
+      !> stored as it stands.  This half selects ROWS, so it works on the
+      !> transpose and leaves core_tmp(1:rank_new, 1:mm) holding X with
+      !> A^T ~ A^T(:, jpvt(1:rank_new)) X; the placement below is the only
+      !> thing that differs between levels.  With xdat/jpvt_in/rank_in present
+      !> the device already did it (GPU_BACKEND/bf_gpu).
+      if (level /= level_final .and. level /= 0) then
+         allocate (core_tmp(rankmax_c, rankmax_r))
+         allocate (jpvt(max(rankmax_c, rankmax_r)))
+         jpvt = 0
+         if (present(rank_in)) then
+            !>**** the device factorized the transposed panel, so its shape has
+            !> to be the one used here; a mismatch would silently reveal the
+            !> rank of a different matrix
+            call BPACK_require(size(xdat, 1) == rankmax_c .and. size(xdat, 2) == rankmax_r, &
+                               'bf_gpu rank-reveal: the panel shape differs from the block''s')
+            rank_new = rank_in
+            jpvt(1:rank_new) = jpvt_in(1:rank_new)
+            core_tmp(1:rank_new, 1:mm) = xdat(1:rank_new, 1:mm)
          else
             allocate (core(rankmax_c, rankmax_r))
-            allocate (core_tmp(rankmax_c, rankmax_r))
             call copymatT(submats(index_ij)%dat, core, rankmax_r, rankmax_c)
             call copymatT(submats(index_ij)%dat, core_tmp, rankmax_r, rankmax_c)
-            allocate (jpvt(max(rankmax_c, rankmax_r)))
             allocate (tau(max(rankmax_c, rankmax_r)))
-            jpvt = 0
             call geqp3modf90(core, jpvt, tau, option%tol_comp, BPACK_SafeUnderflow, rank_new, flop=flop)
             flops = flops + flop
-
             if (rank_new > 0) then
                call un_or_mqrf90(core, tau, core_tmp, 'L', 'C', rankmax_c, mm, rank_new, flop=flop)
                flops = flops + flop
@@ -3989,6 +4337,18 @@ do i_dim = 1,dims_row(dim)
                jpvt(1) = 1
                core_tmp = 0
             endif
+         endif
+      endif
+
+      if (level == level_butterfly + 1) then
+         if (level == level_final) then
+            index_i_loc_k = (index_i - blocks%ButterflyU%idx)/blocks%ButterflyU%inc + 1
+            mm = size(submats(index_ij)%dat,1)
+            rank_new = size(submats(index_ij)%dat,2)
+            allocate (blocks%ButterflyU%blocks(index_i_loc_k)%matrix(mm, rank_new))
+            blocks%ButterflyU%blocks(index_i_loc_k)%matrix = submats(index_ij)%dat
+
+         else
 
             index_i_loc_k = (index_i - blocks%ButterflyU%idx)/blocks%ButterflyU%inc + 1
             allocate (blocks%ButterflyU%blocks(index_i_loc_k)%matrix(mm, rank_new))
@@ -4026,26 +4386,6 @@ do i_dim = 1,dims_row(dim)
          else
             index_i_loc_s = (index_i - blocks%ButterflySkel(level)%idx_r)/blocks%ButterflySkel(level)%inc_r + 1
             index_j_loc_s = (index_j - blocks%ButterflySkel(level)%idx_c)/blocks%ButterflySkel(level)%inc_c + 1
-            allocate (core(rankmax_c, rankmax_r))
-            allocate (core_tmp(rankmax_c, rankmax_r))
-            call copymatT(submats(index_ij)%dat, core, rankmax_r, rankmax_c)
-            call copymatT(submats(index_ij)%dat, core_tmp, rankmax_r, rankmax_c)
-            allocate (jpvt(max(rankmax_c, rankmax_r)))
-            allocate (tau(max(rankmax_c, rankmax_r)))
-            jpvt = 0
-            call geqp3modf90(core, jpvt, tau, option%tol_comp, BPACK_SafeUnderflow, rank_new, flop=flop)
-            flops = flops + flop
-
-            if (rank_new > 0) then
-               call un_or_mqrf90(core, tau, core_tmp, 'L', 'C', rankmax_c, mm, rank_new, flop=flop)
-               flops = flops + flop
-               call trsmf90(core, core_tmp, 'L', 'U', 'N', 'N', rank_new, mm, flop=flop)
-               flops = flops + flop
-            else
-               rank_new = 1
-               jpvt(1) = 1
-               core_tmp = 0
-            endif
 
             allocate (blocks%ButterflyKerl(level)%blocks(index_i_loc_k, index_j_loc_k)%matrix(mm1, rank_new))
             allocate (blocks%ButterflyKerl(level)%blocks(index_i_loc_k + 1, index_j_loc_k)%matrix(mm2, rank_new))
@@ -4075,6 +4415,7 @@ do i_dim = 1,dims_row(dim)
       if (allocated(matrix_V)) deallocate (matrix_V)
       if (allocated(select_row)) deallocate (select_row)
       if (allocated(select_column)) deallocate (select_column)
+
    end subroutine BF_compress_NlogN_oneblock_C_rankreveal
 
 
@@ -5182,6 +5523,7 @@ do i_dim = 1,dims_row(dim)
    subroutine BF_compress_N15(blocks, boundary_map, Nboundall, Ninadmissible, groupm_start, option, Memory, stats, msh, ker, ptree, statflag)
 
       implicit none
+      integer, allocatable :: nnm(:, :), nnn(:, :)  ! (the knn lists of the rows, columns)
 
       integer Nboundall, Ninadmissible, statflag
       integer boundary_map(:,:)
@@ -5407,12 +5749,15 @@ if(option%elem_extract>=1)then ! advancing multiple acas for entry extraction
                      r_est_knn_r = 0
                      r_est_knn_c = 0
 
+                     allocate (nnm(M, option%knn), nnn(N, option%knn))
+                     call BPACK_knn_fetch_range(msh, option, header_m, M, nnm)
+                     call BPACK_knn_fetch_range(msh, option, header_n, N, nnn)
                      do i = 1, M
                         edge_m = header_m + i - 1
                         do iii = 1, option%knn
-                           if (msh%nns(edge_m, iii) >= header_n .and. msh%nns(edge_m, iii) <= header_n + N - 1) then
+                           if (nnm(i, iii) >= header_n .and. nnm(i, iii) <= header_n + N - 1) then
                               r_est_knn_c = r_est_knn_c + 1
-                              select_column_knn(r_est_knn_c) = msh%nns(edge_m, iii) + 1 - header_n
+                              select_column_knn(r_est_knn_c) = nnm(i, iii) + 1 - header_n
                            endif
                         enddo
                      enddo
@@ -5422,14 +5767,15 @@ if(option%elem_extract>=1)then ! advancing multiple acas for entry extraction
                      do j = 1, N
                         edge_n = header_n + j - 1
                         do jjj = 1, option%knn
-                           if (msh%nns(edge_n, jjj) >= header_m .and. msh%nns(edge_n, jjj) <= header_m + M - 1) then
+                           if (nnn(j, jjj) >= header_m .and. nnn(j, jjj) <= header_m + M - 1) then
                               r_est_knn_r = r_est_knn_r + 1
-                              select_row_knn(r_est_knn_r) = msh%nns(edge_n, jjj) + 1 - header_m
+                              select_row_knn(r_est_knn_r) = nnn(j, jjj) + 1 - header_m
                            endif
                         enddo
                      enddo
                      r_est_tmp = r_est_knn_r
                      if (r_est_knn_r > 0) call remove_dup_int(select_row_knn, r_est_tmp, r_est_knn_r)
+                     deallocate (nnm, nnn)
                      if (r_est_knn_r > 0 .and. r_est_knn_c > 0) then
                         submats(index_ij_loc*2-1)%nr=M
                         submats(index_ij_loc*2-1)%nc=r_est_knn_c
@@ -8609,7 +8955,8 @@ time_tmp = time_tmp + n2 - n1
             rank = rank + rankup
 
             !>**** update fnorm of UV and matUmatV
-            call LR_Fnorm(column_R, row_Rtmp, M, N, rankup, normUV, tolerance*1e-2, Flops=flop)
+            ! (the norm of the appended update U_new V_new, U_new = column_R(:, jpvt(1:rankup)))
+            call LR_Fnorm(SVD_Q%matU(:, rank - rankup + 1:rank), row_Rtmp, M, N, rankup, normUV, tolerance*1e-2, Flops=flop)
             stats%Flop_Fill = stats%Flop_Fill + flop
             ! if(rankup<8)then ! update fnorm seems more efficienct than recompute fnorm when block size is small
             call LR_FnormUp(SVD_Q%matU, SVD_Q%matV, M, N, 0, rank - rankup, rankup, rmax, normA, normUV, tolerance*1e-2, Flops=flop)
@@ -8670,6 +9017,7 @@ time_tmp = time_tmp + n2 - n1
 
 
       implicit none
+      integer, allocatable :: nnm(:, :), nnn(:, :)  ! (the knn lists of the rows, columns)
 
       integer rank, rank0, rankup, ranknew, row, column, rankmax, N, M, rmax, rmax0
       DT, allocatable:: row_R(:, :), row_R_knn(:, :), row_Rtmp(:, :), row_Rtmp_knn(:, :), column_R(:, :), column_R_knn(:, :), column_RT(:, :), fullmat(:, :), fullmat1(:, :)
@@ -8747,12 +9095,15 @@ time_tmp = time_tmp + n2 - n1
          r_est_knn_r = 0
          r_est_knn_c = 0
 
+         allocate (nnm(M, option%knn), nnn(N, option%knn))
+         call BPACK_knn_fetch_range(msh, option, header_m, M, nnm)
+         call BPACK_knn_fetch_range(msh, option, header_n, N, nnn)
          do i = 1, M
             edge_m = header_m + i - 1
             do iii = 1, option%knn
-               if (msh%nns(edge_m, iii) >= header_n .and. msh%nns(edge_m, iii) <= header_n + N - 1) then
+               if (nnm(i, iii) >= header_n .and. nnm(i, iii) <= header_n + N - 1) then
                   r_est_knn_c = r_est_knn_c + 1
-                  select_column_knn(r_est_knn_c) = msh%nns(edge_m, iii) + 1 - header_n
+                  select_column_knn(r_est_knn_c) = nnm(i, iii) + 1 - header_n
                endif
             enddo
          enddo
@@ -8763,14 +9114,15 @@ time_tmp = time_tmp + n2 - n1
          do j = 1, N
             edge_n = header_n + j - 1
             do jjj = 1, option%knn
-               if (msh%nns(edge_n, jjj) >= header_m .and. msh%nns(edge_n, jjj) <= header_m + M - 1) then
+               if (nnn(j, jjj) >= header_m .and. nnn(j, jjj) <= header_m + M - 1) then
                   r_est_knn_r = r_est_knn_r + 1
-                  select_row_knn(r_est_knn_r) = msh%nns(edge_n, jjj) + 1 - header_m
+                  select_row_knn(r_est_knn_r) = nnn(j, jjj) + 1 - header_m
                endif
             enddo
          enddo
          r_est_tmp = r_est_knn_r
          if (r_est_knn_r > 0) call remove_dup_int(select_row_knn, r_est_tmp, r_est_knn_r)
+         deallocate (nnm, nnn)
          allocate (row_R_knn(r_est_knn_r, N))
          allocate (row_Rtmp_knn(r_est_knn_r, N))
          allocate (core_knn(r_est_knn_r, r_est_knn_c))
@@ -8876,6 +9228,12 @@ time_tmp = time_tmp + n2 - n1
 
                rank = rank + rankup
                rank0 = rank
+               ! (the seed's norm starts that of the approximation, normA, so that the ACA iterations stop relative to
+               ! the whole block, not to what remains after the seed; normUV = normA: at least one ACA iteration)
+               call LR_Fnorm(SVD_Q%matU(:, rank - rankup + 1:rank), row_Rtmp_knn, M, N, rankup, normUV, tolerance*1e-2, &
+                             Flops=flop)
+               stats%Flop_Fill = stats%Flop_Fill + flop
+               normA = normUV
 
                ! if (rank == rmax)then
                !    goto 10 !>*** skip ACA iteration
@@ -9055,7 +9413,8 @@ time_tmp = time_tmp + n2 - n1
             rank = rank + rankup
 
             !>**** update fnorm of UV and matUmatV
-            call LR_Fnorm(column_R, row_Rtmp, M, N, rankup, normUV, tolerance*1e-2, Flops=flop)
+            ! (the norm of the appended update U_new V_new, U_new = column_R(:, jpvt(1:rankup)))
+            call LR_Fnorm(SVD_Q%matU(:, rank - rankup + 1:rank), row_Rtmp, M, N, rankup, normUV, tolerance*1e-2, Flops=flop)
             stats%Flop_Fill = stats%Flop_Fill + flop
             call LR_FnormUp(SVD_Q%matU, SVD_Q%matV, M, N, rank0, rank - rankup, rankup, rmax, normA, normUV, tolerance*1e-2, Flops=flop)
 
@@ -9285,7 +9644,8 @@ time_tmp = time_tmp + n2 - n1
 
 
             !>**** update fnorm of UV and matUmatV
-            call LR_Fnorm(column_R, row_Rtmp, M, N, rankup, acaquants%normUV, tolerance*1e-2, Flops=flop)
+            ! (the norm of the appended update U_new V_new, U_new = column_R(:, jpvt(1:rankup)))
+            call LR_Fnorm(acaquants%matU(:, rank - rankup + 1:rank), row_Rtmp, M, N, rankup, acaquants%normUV, tolerance*1e-2, Flops=flop)
             flops = flops + flop
             call LR_FnormUp(acaquants%matU, acaquants%matV, M, N, acaquants%rank0, rank - rankup, rankup, rank, acaquants%normA, acaquants%normUV, tolerance*1e-2, Flops=flop)
 
@@ -10451,7 +10811,7 @@ time_tmp = time_tmp + n2 - n1
             write(*,*) 'Full_construction_MD FFT path requires M_loc/N_loc'
             stop
          endif
-         fft_npad = product(blocks%M_loc + blocks%N_loc - 1)
+         fft_npad = BP_MD_fft_circulant_npad(Ndim, blocks%M_loc, blocks%N_loc)
          allocate(kernel_fft(fft_npad))
          call LogMemory(stats, SIZEOF(kernel_fft)/1024.0d3)
          passflag = 0

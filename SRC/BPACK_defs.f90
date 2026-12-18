@@ -206,6 +206,7 @@ module BPACK_DEFS
         integer:: Ndim=0
         integer:: nproc=0
         integer:: compact_slots=0
+        integer:: round=0 !< D1: 0 = all slots, r>0 = only the slots streamed in round r
         type(vec_redist_peer_MD), allocatable:: send(:)
         type(vec_redist_peer_MD), allocatable:: recv(:)
     end type vec_redist_plan_MD
@@ -251,6 +252,11 @@ module BPACK_DEFS
         integer:: nuniq = 0
         integer, allocatable:: slot_map(:)
         integer, allocatable:: owner_slot(:)
+        !>**** D1 (slot streaming): the unique input slots of a level are gathered and
+        ! applied in rounds so that only one round's vectors, and the receive staging that
+        ! fills them, are live at a time. round(u) in 1..nround; nround==1 means off.
+        integer:: nround = 1
+        integer, allocatable:: round(:)
     end type vec_redist_groupmap_MD
 
     !>**** cached local MD MVP work vectors, used to avoid repeated allocation churn
@@ -484,6 +490,8 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         integer row_group !< row group number
         integer style !< 1: full block 2: compressed block 4: hierarchical block
         integer:: is_transpose_view = 0 !< 1 when U/V alias a transposed sibling block
+        integer, allocatable :: gpu_urow(:), gpu_vrow(:) !< HODLR GPU entry extraction (HODLR_gpu_fill_rows): the row of gpu_u, gpu_v holding each local row of U, V it reads (0: none)
+        DT, allocatable :: gpu_u(:, :), gpu_v(:, :) !< HODLR GPU entry extraction: those rows of U, V, taken from the GPUs (the host copies stay unfilled)
         integer level_butterfly !< butterfly levels
         integer:: level_half = 0 !< the butterfly level where the row-wise and column-wise orderings meet
         integer:: rankmax=0 !< maximum butterfly ranks
@@ -605,6 +613,9 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
     !>**** one layer in a Bplus
     type onelplus
         integer Nbound !< # of corrected blocks that are further decomposed into deeper layers
+        integer:: Nbound_loc = -1 !< -1: matrices_block holds all Nbound blocks; >=0: matrices_block only holds the Nbound_loc blocks owned by this process (see BP_nblk)
+        integer:: groupm_start = -1 !< (only set when Nbound_loc>=0) the first row group at the level of this layer, i.e., the group of the first row of boundary_map
+        integer, allocatable::blk_loc(:,:) !< (only allocated when Nbound_loc>=0) same shape as boundary_map: index in matrices_block of each inadmissible pair, or -1 if not owned by this process
         integer rankmax !< maximum butterfly rank on this layer
         type(matrixblock), pointer:: matrices_block(:) => null()
         integer, allocatable::boundary_map(:,:) !< inadmisible subgroups for each subgroup
@@ -637,6 +648,8 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         integer ind_ll, ind_bk !< iterator of level and block number in a blockplus
         real(kind=8):: boundary(2) = 0 !< A analytical seperator defined by one out of three coordinates, boundary(1): direction, boundary(2): value
         type(onelplus), pointer:: LL(:) => null() !
+        integer:: leaf_level = -1 !< (only set when the blocks are kept locally) tree level of leaf_head
+        integer, allocatable:: leaf_head(:) !< (only allocated when the blocks are kept locally) head index of every group at level leaf_level, followed by Nunk+1
     end type blockplus
 
 
@@ -712,6 +725,8 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         DT:: phase=1 !< store the sign of logdet
         type(cascadingfactors), allocatable::levels(:) !
         DT,allocatable::fullmat2D(:,:) !< store the full matrix in 2D block-cyclic fashions
+        type(c_ptr) :: gpu = c_null_ptr !< GPU state of the owning Bmatrix (HODLR_use_gpu > 0), borrowed from Bmatrix%gpu
+        logical :: gpu_host_stale = .false. !< the host copies of the low-rank factors built on the GPU are unfilled (HODLR_gpu_fetch_host)
     end type hobf
 
 
@@ -768,6 +783,8 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
     type Bmatrix
         integer Maxlevel
         type(c_ptr) :: h2 = c_null_ptr
+        type(c_ptr) :: gpu = c_null_ptr !< GPU state (the GPU evaluator of the entries, HODLR device data), owned here
+        type(c_ptr) :: dist64 = c_null_ptr !< a format 1, 2, 3 or 5 matrix made with c_bpack_construct_init_distributed64: its layout, points and 64-bit callbacks (C_BPACK_wrapper.cpp), owned here
         DT, allocatable::xtrue(:,:), b_true(:,:) !< sparse verification vector and exact product retained for solve-error checks
         type(hobf), pointer::ho_bf => null()
         type(Hmat), pointer::h_mat => null()
@@ -821,6 +838,13 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         integer::RecLR_leaf !< bottom level operations in a recursive merge-based LR compression: SVD, RRQR, ACA, BACA
         real(kind=8):: near_para !< parameters used to determine whether two groups are nearfield or farfield pair
         real(kind=8):: knn_near_para !< parameters used to determine whether two groups are nearfield or farfield pair, used for knn search
+                                     !< (a point's candidates: the points of the leaf groups whose ancestors are all near its leaf's,
+                                     !< |c_P - c_Q| <= knn_near_para*(r_P + r_Q)/2).  With every leaf holding more than knn points,
+                                     !< knn_near_para = 6 is the most any points need: the lists are then exact (a point's k-th
+                                     !< neighbour lies within 2 r of its leaf's centre; 10 if a group's radius may exceed its
+                                     !< parent's).  The default 3 is exact on smoothly distributed points (about 2.4 needed for
+                                     !< leaves of 200 points in 3D) at far fewer candidates, but can miss the neighbours of a point
+                                     !< grouped across a gap with a distant cluster (up to 6 needed); below about 2.5 even smooth points lose neighbours.
         real(kind=8):: scale_factor !< parameters used to scale matrix entries
         integer::rmax !< maximum rank truncation
         integer:: elem_extract !< 1: use user-defined element extraction 0: use user-defined formula
@@ -830,11 +854,28 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         integer:: trans_invariant !< 1: reuse HTENSOR blocks by relative offset; 2: reuse by squared offset distance
         integer:: htensor_mvp_level_batch !< number of HTENSOR levels grouped in one MVP call; 1 keeps level-by-level memory
         integer:: reduction_threshold !< 7: H2 process-reduction threshold
+        integer:: H2_unstructured !< 1: use the color-only unstructured H2 backend; 0: structured Color/CA
         integer:: CA_level !< first H2 level using communication-avoiding factorization; 10000 selects color
-        integer:: H2_use_sketch !< 1: use sparse sketching for H2 ID; 0: apply RRQR to the full 2-hop workspace
+        integer:: H2_use_sketch !< H2 ID mode: 0 full workspace, 1 materialized sketch, 2 streamed sketch when H2_ID_proxy!=2
+        integer:: H2_lazy_schur !< H2 color Schur mode: 0 eager, 1 lazy far, 2 lazy far plus generated near
+        integer:: H2_compress_factors !< H2 GPU lossy compression (nvCOMP bitcomp) at tol_comp: 0 off, 1 on: the factors kept on the device for the solve (X_NR, T, X_SR) and the factorization's own data (the fill sources later waves and the level transition read, the near and parent blocks held under memory pressure, the CA blocks on more than one rank), so the factorization is lossy too, within the tolerance; with H2_partial instead the F22 records the Schur complement's entries and products read, kept on the host at 0.02 tol_comp (the partial solves' factors uncompressed); for a compression-only H2 (precon 2, GPU compression, symmetric kernel) its coupling and leaf near blocks: not stored with a GPU entry evaluator (the device matvec evaluates each block where it reads it; the host matvec and entry extraction then cannot read them), otherwise kept compressed at 0.02 tol_comp on the device and the host; no other value
+        integer:: H2_GEMM_split !< maximum OpenMP task split for one H2 color work item; 0 disables splitting
+        integer:: H2_XRR_factor !< H2 X_RR pivot factorization: 0 Bunch-Kaufman, 1 LU with partial pivoting
+        integer:: H2_use_gpu !< H2 Color levels: 0 CPU, 1 GPU backend, its real double GEMMs on the FP64 tensor cores (2, the old tensor-core mode, is taken as 1; requires a build with enable_h2_gpu)
+        integer:: HODLR_use_gpu !< HODLR (format 1, LRlevel 0): 0 CPU, 1 GPU backend, 2 GPU backend with FP64 tensor-core GEMMs (requires a build with enable_h2_gpu)
+        integer:: HODLR_gpu_pieces !< HODLR GPU construction (HODLR_use_gpu > 0): pieces per rank of a low-rank block shared by several ranks, spread over its ranks by estimated cost (rounded down to a power of 2; 1: the CPU's pieces, each on its rank)
+        integer:: H2_CA_staged_halo !< H2 CA halo mode: 0 legacy gather, 2 staged/overlapped gather
+        integer:: H2_CA_owner_component !< H2 CA component ownership: 0 replicated, 3 asynchronous owner schedule
+        integer:: H2_CA_solve !< H2 GPU, replicated CA levels (H2_CA_owner_component 0): how the level is solved: 0 replicated (the ghosts' factors kept, applied again on every rank holding them), 1 home (each box's factors applied by its home rank only, the ghosts' factors not kept; the vector exchanged by wave)
+        integer:: H2_CA_pack_shared !< H2 GPU, replicated CA levels (H2_CA_owner_component 0, H2_compress_factors 1): the near blocks held by more than one rank packed through the ghosts' groups: 0 auto (when the level's estimate does not fit under the hold limit), 1 always, 2 never (no rank packs them; the card must hold them raw)
+        integer:: H2_CA_owner_serial !< 1: serialize the CA component-owner schedule as a correctness oracle
         integer:: H2_ID_radius !< diagnostic H2 ID neighborhood radius; 2 keeps the standard workspace
         integer:: H2_ID_proxy !< H2 ID proxy mode: 0 none, 1 geometric surface, 2 adaptive row sampling
         integer:: H2_ID_proxy_points !< geometric surface samples for H2 ID proxy mode 1
+        integer:: H2_partial !< H2 partial factorization (H2_unstructured 1, sym 0): the first H2_partial points in input order (F11) are eliminated, the rest (F22) retained; the object then serves the front's partial solves and the Schur complement F22 - F21 F11^-1 F12 (c_bpack_partial_*); 0 (default): full factorization
+        integer:: H2_partial_extract !< H2 partial factorization (H2_partial > 0, H2_use_gpu 1): where the Schur complement's entries (c_bpack_extractelement) are computed: 0 auto (default: the device when the records are on it and the call is large enough, else the host), 1 the device when the records are on it, 2 the host
+        integer:: H2_extract !< compression-only H2 (precon 2, H2_use_gpu 1): where a compressed H2's entries (c_bpack_extractelement) are computed: 0 auto (default: the host - the device path is measurably slower in situ, see the measurement in GPU_BACKEND/h2_gpu/extract_device.hpp), 1 the device when the compression kept its blocks there, 2 the host
+        real(kind=8):: H2_s_op !< H2 IDs: absolute floor tol_comp*H2_s_op on the rank rule, |R_kk| > max(tol_comp |R_11|, tol_comp H2_s_op); 0 off (default). At most ||A|| for compression-only H2 (precon 2), at most 1/||A^-1|| for the factorization (K + tau^2 I: tau^2)
         integer:: use_fft_circulant !< 1: use reduced-kernel FFT circulant MVP, 2: build FFT circulant from fullmat then free fullmat
         integer:: fftw_plan_mode !< FFTW apply-plan mode: 0 estimate, 1 measure, 2 patient, 3 exhaustive
 
@@ -844,6 +885,7 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         real(kind=8) tol_rand     !< tolerance for randomized contruction, mostly used in matrix inversion
         real(kind=8) jitter     !< jittering for dense diagonal blocks
         integer iter_solver     !< the choice of iterative solvers (GMRES, TFQMR, IterativeRefinement or CG)
+        integer gmres_restart   !< the restart length of GMRES (iter_solver 2)
         integer powiter     !< order of power iteration in randomized LR
         integer less_adapt     !< 0 for rank adaptation for all BF levels, 1 for rank adaptation for the outtermost BF levels
         integer::schulzorder !< order (>=2) of schultz iteration
@@ -881,6 +923,7 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         real(kind=8) Time_C_Mult_RedistSetup, Time_C_Mult_RedistSetupLocal, Time_C_Mult_RedistAlloc, Time_C_Mult_RedistFree, Time_C_Mult_RedistTotal
         real(kind=8) Time_C_Mult_Pack, Time_C_Mult_Full, Time_C_Mult_Unpack, Time_C_Mult_Final
         real(kind=8) Time_C_Mult_Reshape, Time_C_Mult_Gemm
+        real(kind=8) :: Cnt_C_Mult_Gemm_Group = 0d0, Cnt_C_Mult_Gemm_Task = 0d0, Flop_C_Mult_Gemm = 0d0, Time_C_Mult_Gemm_Task = 0d0   !< MD matvec block GEMMs: passes, tasks, flops, in-task time (MDSPLIT diagnostics)
         real(kind=8) Time_C_Mult_Reshape_Init, Time_C_Mult_Reshape_Right, Time_C_Mult_Reshape_Middle, Time_C_Mult_Reshape_Left, Time_C_Mult_Reshape_Final
         real(kind=8) Time_C_Mult_FFT_Total, Time_C_Mult_FFT_Check, Time_C_Mult_FFT_Apply, Time_C_Mult_FFT_Alloc
         real(kind=8) Time_C_Mult_FFT_Input, Time_C_Mult_FFT_Forward, Time_C_Mult_FFT_Multiply, Time_C_Mult_FFT_Backward, Time_C_Mult_FFT_Output
@@ -888,6 +931,13 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         real(kind=8) Time_Direct_LU, Time_Add_Multiply, Time_Multiply, Time_XLUM, Time_Split, Time_Comm, Time_Idle, Time_Factor
         real(kind=8) Mem_Current, Mem_peak, Mem_Sblock, Mem_SMW, Mem_Direct_inv, Mem_Direct_for, Mem_int_vec, Mem_Comp_for, Mem_Fill, Mem_Factor
         real(kind=8) Flop_Fill, Flop_Factor, Flop_Sol, Flop_C_Mult, Flop_C_Extract, Flop_BF_MVP_Gemm_Leaf, Flop_BF_MVP_Gemm_Kernel, Flop_Tmp
+        !< the butterfly extraction's gemms (BF_block_extraction): how many
+        !< and the seconds inside them, to separate the arithmetic from the
+        !< per-block work around it.  Reset with Flop_Tmp.
+        real(kind=8) :: Cnt_Extract_Gemm = 0d0, Time_Extract_Gemm = 0d0
+        !< the GPU backend's first-use costs a construction paid (a GPU evaluator's
+        !< warm-up: an NVRTC compile, a first launch), left out of Time_Fill
+        real(kind=8) :: Time_GPU_Warmup = 0d0
         integer, allocatable:: rankmax_of_level(:), rankmin_of_level(:) !< maximum and minimum ranks observed at each level of BPACK during matrix fill
         integer, allocatable:: rankmax_of_level_global(:) !< maximum ranks among all processes observed at each level of BPACK during matrix fill
         integer, allocatable:: rankmax_of_level_global_factor(:) !< maximum ranks among all processes observed at each level of BPACK during matrix factorization
@@ -899,6 +949,13 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
     !>**** quantities related to geometries, meshes, unknowns and points
     type mesh
         integer Nunk !< size of the matrix
+        logical :: distributed64 = .false. !< uses the distributed 64-bit ordering interface: no xyz, new2old
+                                           !< or old2new; the entry callbacks take tree indices (1-based)
+        integer(c_int64_t) :: Nunk64 = 0
+        integer(c_int64_t) :: Ninput_loc64 = 0
+        integer(c_int64_t) :: Ninternal_loc64 = 0
+        integer(c_int64_t) :: idxs64 = 1
+        integer(c_int64_t) :: idxe64 = 0
         integer Dist_level !< used in Hmatrix solver, the level at which parallelization is performed
         integer Maxgroup !< number of nodes in the partition tree
         integer idxs, idxe  !< range of local row/column indices after reordering
@@ -907,13 +964,37 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         integer, allocatable:: old2new(:) !< index mapping from old ordering to new ordering
         integer, allocatable::pretree(:) !< dimension 2**Maxlevel containing box size of each leaf node
         integer, allocatable::nns(:, :) !< index (after permutation) of k-nearest neighbours for each point
+        !< (not allocated for a distributed64 matrix: each rank holds its own range's lists in the
+        !< state below, read with BPACK_knn_fetch, or BPACK_knn_stage and BPACK_knn_lookup)
+        type(c_ptr) :: dist64 = c_null_ptr !< (distributed64) the matrix's state (C_BPACK_wrapper.cpp; owned by
+                                           !< Bmatrix%dist64): its points' window, and with knn > 0 its lists'
+        integer, allocatable:: knn_edges(:) !< (distributed64) the points whose lists are staged (sorted, distinct)
+        integer, allocatable:: knn_rows(:, :) !< (distributed64) their lists, size(knn_edges) x knn
         type(basisgroup), allocatable:: basis_group(:)
     end type mesh
 
     !>**** quantities related to specific matrix kernels
+    !>**** a low-rank term U V^T added to every entry of a matrix's construction (c_bpack_set_entry_addend), its rows
+    !> distributed as the matrix's: this rank's rows of U and V, then rows fetched from the ranks owning them
+    !> (BPACK_addend_fetch) while needed
+    type entry_addend
+        DT, allocatable :: u(:, :), v(:, :) !< the rows held: this rank's first (slots 1 .. nu_loc, nv_loc), then fetched ones
+        integer, allocatable :: umap(:), vmap(:) !< the slot of each row (tree order) of U, V; 0: not held
+        integer, allocatable :: urow(:), vrow(:) !< the row of each slot
+        integer, allocatable :: mp(:, :), np(:, :) !< the rows of U, V each rank of the term's group owns (first, last)
+        integer :: nu = 0, nv = 0 !< the slots in use
+        integer :: nu_loc = 0, nv_loc = 0 !< of them this rank's own rows
+        integer :: r = 0 !< the rank of the term
+        integer :: head = 0 !< MyID of the first rank of the term's group (the matrix's ranks)
+        logical :: on_device = .false. !< the GPU construction holds the rows and adds the term to the entries it takes from the host (HODLR_gpu_addend_begin)
+        logical :: skip = .false. !< element_Zmn_blocklist_user leaves the term out (while HODLR_gpu_host_entries lets the device add it)
+    end type entry_addend
+
     type kernelquant
 
         DT, allocatable :: matZ_glo(:, :) !< Full Matrix: the full matrix to sample its entries
+        type(entry_addend), allocatable :: addend !< a low-rank term added to every entry the matrix's construction takes (c_bpack_set_entry_addend)
+        type(c_ptr) :: gpu_entries = c_null_ptr !< a butterfly's GPU evaluator (c_bf_set_gpu_*), bound by its construction: element_Zmn_blocklist_user takes the entries from the device
 
         class(*), pointer :: QuantApp => null() !< Kernels Defined in Fortran: pointer to the user-supplied derived type for computing one element of Z
         procedure(F_Zelem), nopass, pointer :: FuncZmn => null() !< Kernels Defined in Fortran: procedure pointer to the user-supplied derived type for computing one element of Z
@@ -948,6 +1029,7 @@ integer, allocatable::index_MD(:, :, :) !< an array of block offsets
         type(Hstat), pointer::stats !< Use this metadata in blocked element extraction
         type(Hoption), pointer::option !< Use this metadata in blocked element extraction
         type(kernelquant), pointer::ker !< Use this metadata in blocked element extraction
+        type(proctree), pointer::ptree_caller => null() !< The caller's process tree when bmat is built on a subset of its ranks (BPACK_ExtractElement_Bridge; bmat, msh, ptree, stats and option then null outside the subset)
     end type quant_bmat
 
     !>**** a derived type containing a pointer to a block

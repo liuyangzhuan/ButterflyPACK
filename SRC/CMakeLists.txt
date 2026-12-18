@@ -66,6 +66,7 @@ MISC_linkedlist.f90
 MISC_DenseLA.f90
 BPACK_defs.f90
 MISC_utilities.f90
+BPACK_gpu.f90
 Bplus_utilities.f90
 BPACK_utilities.f90
 Bplus_pack_unpack_for_MPI.f90
@@ -79,6 +80,7 @@ BPACK_randomized.f90
 BPACK_factor.f90
 BPACK_wrapper.f90
 C_BPACK_wrapper.cpp
+BPACK_gpu_wrapper.cpp
 )
 
 if (CMAKE_CURRENT_SOURCE_DIR MATCHES "/SRC$" OR
@@ -98,8 +100,7 @@ endif ()
 
 add_library(butterflypack OBJECT ${sources} ${headers})
 target_include_directories(butterflypack PRIVATE
-  ${CMAKE_SOURCE_DIR}/h2_parallel
-  ${CMAKE_SOURCE_DIR}/h2_parallel/color_CA)
+  ${CMAKE_SOURCE_DIR}/h2_parallel ${CMAKE_SOURCE_DIR}/GPU_BACKEND)
 
 if (enable_parsec)
   set(PARSEC_HMAT_PTG_JDF ${CMAKE_CURRENT_SOURCE_DIR}/parsec_hmat_factorization_ptg.jdf)
@@ -157,6 +158,12 @@ if (enable_python)
   target_include_directories(butterflypack_python PRIVATE
     ${CMAKE_CURRENT_LIST_DIR}
   )
+  if (enable_h2_gpu)
+    # the CUDA kernels of the H2 and HODLR GPU backends, called by the code compiled into this module
+    target_sources(butterflypack_python PRIVATE $<TARGET_OBJECTS:h2_gpu_kernels> $<TARGET_OBJECTS:hodlr_gpu_kernels>
+                                                $<TARGET_OBJECTS:bf_gpu_kernels>)
+    target_link_libraries(butterflypack_python PUBLIC ${H2_GPU_LIB})
+  endif()
 endif()
 
 # Define GNU standard installation directories
