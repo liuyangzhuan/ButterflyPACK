@@ -6275,22 +6275,19 @@ end subroutine TensorPermute
       nb1Dc = N
       nb1Dr = ceiling_safe(M/dble(nproc))
       allocate (M_p_1D(nproc, 2))
-      do ii = 1, nproc
-         M_p_1D(ii, 1) = (ii - 1)*nb1Dr + 1
-         M_p_1D(ii, 2) = ii*nb1Dr
+      do ii = 1, nproc ! with M small against nproc the last processes hold no row: (M+1,M)
+         M_p_1D(ii, 1) = min((ii - 1)*nb1Dr, M) + 1
+         M_p_1D(ii, 2) = min(ii*nb1Dr, M)
       enddo
-      M_p_1D(nproc, 2) = M
       jj = ptree%myid - ptree%pgrp(pgno_o)%head + 1
       myArows = M_p_1D(jj, 2) - M_p_1D(jj, 1) + 1
       myAcols = N
       call descinit_wp(desc1D, M, N, nb1Dr, nb1Dc, 0, 0, ctxt1D, max(myArows, 1), info)
 ! write(*,*)ptree%MyID,M,N,myArows,myAcols,'1D',nproc
-      ld=0
-      if (myArows > 0 .and. myAcols > 0) then
-         allocate (dat_1D(max(1,myArows), max(1,myAcols)))
-         ld = max(1,myArows)
-         dat_1D = 0
-      endif
+      ! allocated also where this process holds no row: pgemr2df90 takes its shape
+      ld = max(1,myArows)
+      allocate (dat_1D(ld, max(1,myAcols)))
+      dat_1D = 0
       ctxt = ptree%pgrp(pgno_o)%ctxt
       call blacs_gridinfo_wrp(ctxt, nprow, npcol, myrow, mycol)
       if (myrow /= -1 .and. mycol /= -1) then
@@ -6307,7 +6304,7 @@ end subroutine TensorPermute
       call pgemr2df90(M, N, dat_1D, 1, 1, desc1D, dat_o, 1, 1, desc2D, ctxt1DCol)
 
       deallocate (M_p_1D)
-      if (allocated(dat_1D)) deallocate (dat_1D)
+      deallocate (dat_1D)
 
    end subroutine Redistribute1Dto2D
 
@@ -6335,22 +6332,19 @@ end subroutine TensorPermute
       nb1Dc = N
       nb1Dr = ceiling_safe(M/dble(nproc))
       allocate (M_p_1D(nproc, 2))
-      do ii = 1, nproc
-         M_p_1D(ii, 1) = (ii - 1)*nb1Dr + 1
-         M_p_1D(ii, 2) = ii*nb1Dr
+      do ii = 1, nproc ! with M small against nproc the last processes hold no row: (M+1,M)
+         M_p_1D(ii, 1) = min((ii - 1)*nb1Dr, M) + 1
+         M_p_1D(ii, 2) = min(ii*nb1Dr, M)
       enddo
-      M_p_1D(nproc, 2) = M
       jj = ptree%myid - ptree%pgrp(pgno_i)%head + 1
       myArows = M_p_1D(jj, 2) - M_p_1D(jj, 1) + 1
       myAcols = N
       call descinit_wp(desc1D, M, N, nb1Dr, nb1Dc, 0, 0, ctxt1D, max(myArows, 1), info)
 ! write(*,*)ptree%MyID,M,N,myArows,myAcols,'1D',nproc
-      ld=0
-      if (myArows > 0 .and. myAcols > 0) then
-         allocate (dat_1D(max(1,myArows), max(1,myAcols)))
-         ld = max(1,myArows)
-         dat_1D = 0
-      endif
+      ! allocated also where this process holds no row: pgemr2df90 takes its shape
+      ld = max(1,myArows)
+      allocate (dat_1D(ld, max(1,myAcols)))
+      dat_1D = 0
 
       ctxt = ptree%pgrp(pgno_i)%ctxt
       call blacs_gridinfo_wrp(ctxt, nprow, npcol, myrow, mycol)
@@ -6370,7 +6364,7 @@ end subroutine TensorPermute
       call Redistribute1Dto1D(dat_1D, ld, M_p_1D, head_i, pgno_i, dat_o, size(dat_o,1), M_p_o, head_o, pgno_o, N, ptree)
 
       deallocate (M_p_1D)
-      if (allocated(dat_1D)) deallocate (dat_1D)
+      deallocate (dat_1D)
 
    end subroutine Redistribute2Dto1D
 
