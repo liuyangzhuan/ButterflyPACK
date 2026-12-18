@@ -762,10 +762,8 @@ public:
         : tree_(tree), level_(tree->levels[static_cast<size_t>(level_index)]), kernel_(kernel),
           tolerance_(tolerance), heap_(DeviceHeap::instance()), adopt_(std::move(adopt)), occupancy_(occupancy),
           ca_(ca || owner), owner_mode_(owner), compress_factors_(compress_factors)
-#ifdef H2_HAVE_NVCOMP
           , xnr_compressor_(DeviceHeap::instance())
           , fill_compressor_(DeviceHeap::instance())
-#endif
     {
         // A nonsymmetric matrix: directed near blocks (dkey), X_RS and X_RN
         // beside X_SR and X_NR, temp4 a second fill-source store (packed with
@@ -785,7 +783,6 @@ public:
         if (owner_mode_ && !device_exchange_) {
             throw std::runtime_error("LevelEliminator: owner levels need the device exchange (CUDA-aware MPI)");
         }
-#ifdef H2_HAVE_NVCOMP
         // H2 host memory (2026-10-10): with the fill sources stored compressed
         // and the device sketch, the transition puts a freed source back from
         // its packed temp2^T (collect_fill_source) and rebuilds X_RR_full from
@@ -798,7 +795,6 @@ public:
         // LU a failed keep rescued (host_xrr_full_from_lu).
         packed_restore_ = gpu_sketch_ && compress_factors_ >= 1;
         replicated_ = ca_ && !owner_mode_ && compress_factors_ >= 1;
-#endif
     }
     void set_owner_plan(const OwnerPlanView* plan) override {
         if (!owner_mode_) throw std::runtime_error("LevelEliminator: a plan for a level that is not an owner level");
@@ -1662,7 +1658,6 @@ private:
     bool collect_fill_source(const BoxState& st, S* dst, std::vector<const void*>& h_src,
                              std::vector<void*>& h_dst, int store = 0);
     // One batch for everything collected.
-#ifdef H2_HAVE_NVCOMP
     // Whether this block is adopted and still packed (its ptr is null and the
     // key is in the packed store).  A null ptr otherwise means "no block
     // here", which the readers answer from the kernel instead, so the two
@@ -1731,9 +1726,6 @@ private:
                                      std::to_string(key) + ")");
         }
     }
-#else
-    void assert_not_packed(bool, uint64_t, const char*) const {}
-#endif
     // A near-field block this window writes, keyed by its map slot (stable
     // across the replacement of the block it holds).
     void note_write(const void* slot, size_t bytes) {
@@ -1777,7 +1769,6 @@ private:
     std::unordered_map<const void*, size_t> level_writes_;
     std::unordered_map<const void*, int> level_last_wave_;
     int cur_wave_ = 0;
-#ifdef H2_HAVE_NVCOMP
     // Holding the near-field blocks packed turns on how well they compress,
     // which is not the parent blocks' 7.2x by assumption: they are a
     // different matrix at a different point in the elimination.  A bounded
@@ -2369,8 +2360,6 @@ private:
     size_t pb_home_room(const PackedBlock* pb, size_t want) const {
         return pb->home0 + want <= chunk_homes_.size() ? want : 0;
     }
-#endif
-#ifdef H2_HAVE_NVCOMP
     // A block the wave's gather will read, placed at a known offset of the
     // gather window.  The offset is fixed before the items are staged, which
     // is what lets the gather keep one up-front staging: a GatherItem's src
@@ -2508,7 +2497,6 @@ private:
         heap_.free(gathered);
         stats.fw_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     }
-#endif
     void run_fill_batch(const std::vector<const void*>& h_src, const std::vector<void*>& h_dst,
                         cudaStream_t stream);
     // The X_NR of boxes kept without a host copy, copied back from the kept
@@ -2554,15 +2542,11 @@ private:
             const size_t c = static_cast<size_t>(cols);
             std::vector<DataType> t;
             if (bytes > 0) {
-#ifdef H2_HAVE_NVCOMP
                 std::vector<char> packed(bytes);
                 check_cuda(cudaMemcpy(packed.data(), src, bytes, cudaMemcpyDeviceToHost), "X_RS / X_RN host copies");
                 t.resize(rows * c);
                 decompress_xnr_host<S>(packed.data(), reinterpret_cast<S*>(t.data()),
                                        level->chunk_strides.data() + chunk0, nchunks);
-#else
-                throw std::runtime_error("H2 GPU: compressed X_RS / X_RN on the host needs a build with nvCOMP");
-#endif
             } else {
                 t = copy(src, rows * c, "X_RS / X_RN host copies");
             }
@@ -2592,7 +2576,6 @@ private:
                                         MatrixStorage<DataType>::FULL);
                     continue;
                 }
-#ifdef H2_HAVE_NVCOMP
                 const BoxState& st = state_of(box->morton_index);
                 if (packed_t4_of(st) != nullptr && !st.t4_slots.empty() && st.ntot > 0 && st.r > 0) {
                     const size_t nt = static_cast<size_t>(st.ntot), r = static_cast<size_t>(st.r);
@@ -2609,7 +2592,6 @@ private:
                     box->X_RN.set_owned(st.r, st.ntot, std::move(v), MatrixStorage<DataType>::FULL);
                     continue;
                 }
-#endif
                 throw std::runtime_error("LevelEliminator: X_RN of box " + std::to_string(box->morton_index) +
                                          " neither on the host, kept, nor stored");
             }
@@ -2617,7 +2599,6 @@ private:
         int n_plain = 0, n_packed = 0, n_had = 0;
         for (Box* box : skipped_xnr_) {
             if (box->X_NR.is_allocated()) { ++n_had; continue; }
-#ifdef H2_HAVE_NVCOMP
             // No kept record: a keep that failed after this box's chunk had
             // already given its raw temp2 back.  Its temp2^T store is still
             // there, and that is X_NR transposed.
@@ -2646,10 +2627,8 @@ private:
                     continue;
                 }
             }
-#endif
             const auto kept = kept_of(box, "X_NR");
             const KeptSolveBox* kb = kept.box;
-#ifdef H2_HAVE_NVCOMP
             if (kb->xnr_pending) {
                 // Mid-level: this box's kept X_NR is still the fill source's
                 // temp2^T, which the transition has yet to transpose.  Read it
@@ -2679,14 +2658,12 @@ private:
                 ++n_packed;
                 continue;
             }
-#endif
             if (kb->xnr_bytes > 0) {
                 // H2_compress_factors: kb->xnr is xnr_bytes of compressed
                 // chunks, so reading ntot * r elements from it would run off
                 // the end and hand the host nonsense.  Bring the compressed
                 // bytes over (far fewer) and decompress, as the solve's
                 // materialize_host_factors does.
-#ifdef H2_HAVE_NVCOMP
                 std::vector<char> packed(kb->xnr_bytes);
                 check_cuda(cudaMemcpy(packed.data(), kb->xnr, kb->xnr_bytes, cudaMemcpyDeviceToHost),
                            "X_NR host copies (compressed)");
@@ -2695,9 +2672,6 @@ private:
                                        kept.level->chunk_strides.data() + kb->xnr_chunk0, kb->xnr_nchunks);
                 box->X_NR.set_owned(kb->ntot, kb->r, std::move(v), MatrixStorage<DataType>::FULL);
                 ++n_packed;
-#else
-                throw std::runtime_error("H2 GPU: compressed X_NR on the host needs a build with nvCOMP");
-#endif
                 continue;
             }
             box->X_NR.set_owned(kb->ntot, kb->r, copy(kb->xnr, static_cast<size_t>(kb->ntot) * kb->r, "X_NR host copies"),
@@ -2722,7 +2696,6 @@ private:
                 if (kb->xsr_bytes > 0) {
                     // H2_compress_factors: compressed like X_NR, so the bytes
                     // come over and are decompressed here
-#ifdef H2_HAVE_NVCOMP
                     std::vector<char> packed(kb->xsr_bytes);
                     check_cuda(cudaMemcpy(packed.data(), kb->xsr, kb->xsr_bytes, cudaMemcpyDeviceToHost),
                                "X_SR host copies (compressed)");
@@ -2730,9 +2703,6 @@ private:
                     decompress_xnr_host<S>(packed.data(), reinterpret_cast<S*>(v.data()),
                                            kept.level->chunk_strides.data() + kb->xsr_chunk0, kb->xsr_nchunks);
                     box->X_SR.set_owned(kb->k, kb->r, std::move(v), MatrixStorage<DataType>::FULL);
-#else
-                    throw std::runtime_error("H2 GPU: compressed X_SR on the host needs a build with nvCOMP");
-#endif
                 } else {
                     box->X_SR.set_owned(kb->k, kb->r, copy(kb->xsr, k * r, "X_SR host copies"),
                                         MatrixStorage<DataType>::FULL);
@@ -2964,7 +2934,6 @@ private:
     bool ca_ = false;                  // a replicated CA level (ghosts eliminated here too)
     bool early_free_sources_ = false;  // multi-rank level: fill sources released once read
     bool nonsym_ = false;              // a nonsymmetric matrix (see the constructor)
-#ifdef H2_HAVE_NVCOMP
     // H2_compress_factors: the blocks adopted from the level below, still in
     // their compressed form.  packed_owned_ holds the group allocations they
     // point into and is freed with the level.
@@ -2972,13 +2941,10 @@ private:
     std::unordered_map<uint64_t, PackedBlock> packed_edges_;
     std::vector<uint32_t> packed_strides_;
     std::vector<char*> packed_owned_;
-#endif
     int compress_factors_ = 0;         // H2_compress_factors
     bool pack_parents_ = false;        // ... and the parents' blocks are adopted from the device
-#ifdef H2_HAVE_NVCOMP
     WaveXnrCompressor<S> xnr_compressor_;
     WaveXnrCompressor<S> fill_compressor_;  // the fill sources' temp2^T, per slot
-#endif
     // Fill sources whose local readers have all sketched, oldest first.  They
     // stay on the device for the transition (which otherwise restores them
     // from their host copies) until the heap needs their memory.
@@ -2990,7 +2956,6 @@ private:
             // (a box whose X_RR_full was dropped for its LU has no persist
             // block, but its temp2^T is still there to retire)
             if ((es->persist == nullptr && !xrr_rebuilt(*es)) || es->readers > 0) continue;
-#ifdef H2_HAVE_NVCOMP
             if (packed_restore_) {
                 // H2 host memory: no host copy is made.  The transition puts
                 // the temp2^T back from its packed form, and X_RR_full from
@@ -3019,7 +2984,6 @@ private:
                 ++stats.rc_sources;
                 return true;
             }
-#endif
             rescue_skipped_xnr();  // (a restore reads the host copies)
             eliminator_stats().persist_bytes -= static_cast<double>(es->persist_bytes);
             heap_.free(es->persist);  // its readers' launches are all ordered before later ones
@@ -3533,7 +3497,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::begin() {
     // ---- Schur and near-field blocks: adopted from the device transition,
     //      or packed on the host (in parallel), uploaded once, and scattered
     //      into their own heap allocations with one batched copy
-#ifdef H2_HAVE_NVCOMP
     // H2_compress_factors: the transition stored its blocks compressed and
     // handed the raw ones back, so put them back before they are adopted.
     //
@@ -3586,7 +3549,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::begin() {
         // the slot).  At 192^3 the eager set was 0.46-0.48 GB of the 1.8 GB
         // of adopted blocks resident at level 4's peak.
     }
-#endif
     if (adopt_) {
         // (a CA level: the ghosts' blocks too, received from their owners'
         // devices, h2_gpu/ca_halo.hpp)
@@ -3753,7 +3715,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::begin() {
         std::unique_ptr<DataType[]> image_owner(new DataType[max_chunk_elems]);
         DataType* h_image = image_owner.get();
         S* d_image = heap_.alloc<S>(max_chunk_elems * sizeof(S));
-#ifdef H2_HAVE_NVCOMP
         // Placements [i0, i1) of the chunk now in d_image, compressed in
         // groups into runs of the level's host region and entered packed
         // (live, as an adopted parent run); what does not pack - no room on
@@ -3854,7 +3815,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::begin() {
             flush();
             ++pack_stats.ub_chunks;
         };
-#endif
         for (size_t c = 0; c + 1 < chunk_first.size(); ++c) {
             const size_t i0 = chunk_first[c], i1 = chunk_first[c + 1];
             const size_t base = placements[i0].offset;
@@ -3893,15 +3853,11 @@ void LevelEliminator<CoordType, DataType, KernelType>::begin() {
             // exchange buffers and ran out.  Below half nothing changes.
             std::vector<size_t> raw;
             raw.reserve(i1 - i0);
-#ifdef H2_HAVE_NVCOMP
             if (compress_factors_ >= 1 && heap_.used() + elems * sizeof(S) > hold_limit() / 2) {
                 pack_uploaded(i0, i1, base, raw);
             } else {
                 for (size_t i = i0; i < i1; ++i) raw.push_back(i);
             }
-#else
-            for (size_t i = i0; i < i1; ++i) raw.push_back(i);
-#endif
             for (const size_t i : raw) {
                 const Placement& p = placements[i];
                 p.dst->ptr = heap_.alloc_resident<S>(static_cast<size_t>(p.dst->rows) * p.dst->cols * sizeof(S),
@@ -4458,16 +4414,13 @@ void LevelEliminator<CoordType, DataType, KernelType>::sketch_wave(
         std::vector<const void*> src;
         std::vector<void*> dst;
         size_t at = 0;  // its range in the uploaded arrays
-#ifdef H2_HAVE_NVCOMP
         bitcompHandle_t plan{};
         bool have_plan = false;
-#endif
     };
     std::vector<FillGroup> fill_groups;
     char* fill_ptrs = nullptr;
     const void** fill_d_src = nullptr;
     void** fill_d_dst = nullptr;
-#ifdef H2_HAVE_NVCOMP
     {
         // the slots this wave names in each compressed source
         // (a nonsymmetric matrix: the temp4 slots follow the temp2^T ones, at t4_base)
@@ -4611,14 +4564,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::sketch_wave(
             }
         }
     }
-#else
-    for (Plan& p : plans) {
-        for (Source& src : p.sources) {
-            src.t2t_base = src.state->temp2t;
-            src.t4_base = src.state->temp4;
-        }
-    }
-#endif
     // P's right operand; a nonsymmetric matrix's terms: temp2^T's rows with
     // P = X_RR temp4[:, B], temp4's with P = X_RR^T temp2^T[B]
     for (Plan& p : plans) {
@@ -5225,7 +5170,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::sketch_wave(
     // Everything is on one stream, so that order holds without any waiting.
     StreamMarks smarks;   // around each group's sketch of stored rows
     for (size_t g = 0; g < num_groups; ++g) {
-#ifdef H2_HAVE_NVCOMP
         if (g < fill_groups.size() && fill_groups[g].have_plan) {
             FillGroup& fg = fill_groups[g];
             bitcompSetStream(fg.plan, stream);
@@ -5233,7 +5177,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::sketch_wave(
                 throw std::runtime_error("LevelEliminator: decompressing the fill slots failed");
             }
         }
-#endif
         if (!stored_by_group[g].empty()) {
             smarks.mark(stream);
             launch_ordered_sketch_stored(reinterpret_cast<const OrderedSketchItem*>(md + off_stored[g]),
@@ -5266,11 +5209,9 @@ void LevelEliminator<CoordType, DataType, KernelType>::sketch_wave(
         // the F22 step's sketches are done (queued): they stay for the
         // caller, the sketch's other buffers go (later work is queued after)
         for (char* fill : fill_blocks) heap_.free(fill);
-#ifdef H2_HAVE_NVCOMP
         for (FillGroup& fg : fill_groups) {
             if (fg.have_plan) bitcompDestroyPlan(fg.plan);
         }
-#endif
         if (fill_ptrs != nullptr) heap_.free(fill_ptrs);
         if (fill_scratch != nullptr) heap_.free(fill_scratch);
         f22->y.resize(plans.size());
@@ -5378,11 +5319,9 @@ void LevelEliminator<CoordType, DataType, KernelType>::sketch_wave(
     stats.sk_download += marks.seconds(6);
     stats.bytes_down += static_cast<double>(id_bytes);
     for (char* fill : fill_blocks) heap_.free(fill);
-#ifdef H2_HAVE_NVCOMP
     for (FillGroup& fg : fill_groups) {
         if (fg.have_plan) bitcompDestroyPlan(fg.plan);
     }
-#endif
     if (fill_ptrs != nullptr) heap_.free(fill_ptrs);
     if (fill_scratch != nullptr) heap_.free(fill_scratch);  // the wave's decompressed slots
     if (adaptive) {
@@ -5574,9 +5513,7 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
     // CA levels transport nothing)
     close_write_window();
     cur_wave_ = wave_index;
-#ifdef H2_HAVE_NVCOMP
     if (wave_index >= 1) measure_near_blocks(stream);
-#endif
     if (ca_) last_wave_.clear();
     for (int64_t m : last_wave_) {
         const Box* box = level_.find_local_box(m);
@@ -6425,7 +6362,6 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
         };
         const IndexList identity{};
 
-    #ifdef H2_HAVE_NVCOMP
         // H2_compress_factors: the blocks this wave's gather reads come back into
         // a bounded window, a pass at a time, rather than all at once - the
         // unbounded version left 6.16 GB of decompressed copies resident at the
@@ -6490,7 +6426,6 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
         auto tag_fills = [&](size_t pass) {
             while (fill_pass.size() < fills.size()) fill_pass.push_back(pass);
         };
-    #endif
 
         for (int i : chunk_active) {
             WaveBox& wb = boxes[static_cast<size_t>(i)];
@@ -7111,7 +7046,6 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
                              max_store_m, max_store_n, stream);
             check_cuda(cudaStreamSynchronize(stream), "owner stores");  // the image is reused below
         }
-#ifdef H2_HAVE_NVCOMP
         // Step 5's blocks into the near store now, in groups bounded as the
         // owner pass's are.  They used to sit raw until the first owner group
         // to update them came by, which at the 192^3 leaf was 0.88 GB of the
@@ -7142,7 +7076,6 @@ int LevelEliminator<CoordType, DataType, KernelType>::eliminate_wave(
             stats.np5_blocks += stats.np_blocks - blocks0;
             stats.np5_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t_np5).count();
         }
-#endif
         marks.mark(stream);  // 6: step 5 (near blocks)
         phase.next("chunk end");
         // A_NS and X_NS were the last of this chunk's raw output with a
@@ -9287,7 +9220,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::f22_submit_records(S* d_r
         eliminator_stats().bytes_down += static_cast<double>(copied);
         f22_t_[6] += static_cast<double>(copied);
     };
-#ifdef H2_HAVE_NVCOMP
     if (tree_->partial_compress_records) {
         WaveXnrCompressor<S> codec(heap_);
         for (size_t g0 = 0; g0 < items.size();) {
@@ -9364,7 +9296,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::f22_submit_records(S* d_r
             if (kept == nullptr) submit(d_pk, total, std::move(segments), total, shapes);
         }
     }
-#endif
     // the rest from the block itself; its lossy records kept on the device
     // when there is room (copied into a block of their own: the records block
     // goes once T is down)
@@ -9440,7 +9371,6 @@ int LevelEliminator<CoordType, DataType, KernelType>::scratch_points_from_slots(
 // The near and Schur blocks still packed (memory pressure), raw again.
 template<typename CoordType, typename DataType, typename KernelType>
 void LevelEliminator<CoordType, DataType, KernelType>::put_back_packed_blocks() {
-#ifdef H2_HAVE_NVCOMP
     if (!packed_schur_.empty() || !packed_edges_.empty()) {
         std::vector<AdoptedBlock> want;
         for (const auto& [morton, pb] : packed_schur_) {
@@ -9458,7 +9388,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::put_back_packed_blocks() 
         }
         materialize_adopted(want, Context::instance().stream(), MatDownload);
     }
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -10012,7 +9941,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::apply_remote_generators(
                (owner_ != nullptr && is_local(lm) && ls.eliminated);
     };
 
-#ifdef H2_HAVE_NVCOMP
     // H2_compress_factors: the adopted blocks one generator's updates read -
     // ensure_schur's Schur blocks as well as the near blocks replace_edge()
     // and ensure_edge() gather from - as candidates, less what `seen` holds.
@@ -10130,7 +10058,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::apply_remote_generators(
             }
         }
     };
-#endif
     // One generator's updates, into the chunk's batches.
     auto process_gen = [&](const Gen& g) {
         const auto& hop = g.box->one_hop;
@@ -10542,7 +10469,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::apply_remote_generators(
     while (g0 < gens.size()) {
         std::vector<AdoptedBlock> adopted_read;   // what this chunk puts back; packed again at its end
         size_t g1 = g0;
-#ifdef H2_HAVE_NVCOMP
         if (!(packed_schur_.empty() && packed_edges_.empty())) {
             std::unordered_set<const void*> seen;
             size_t bytes = 0;
@@ -10563,9 +10489,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::apply_remote_generators(
         } else {
             g1 = gens.size();
         }
-#else
-        g1 = gens.size();
-#endif
         ++wave_stamp_;
         meta_.clear();
         evals.clear();
@@ -10628,7 +10551,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::apply_remote_generators(
         check_targets(rep_tt, "generator rep_tt");
         check_targets(rep_nn, "generator rep_nn");
         check_cuda(cudaStreamSynchronize(stream), "generator chunk");  // the image is reused by the next chunk
-    #ifdef H2_HAVE_NVCOMP
         // The adopted blocks this pass put back go packed again right away, the
         // way the owner pass's groups do.  Left raw, they stayed resident until
         // some later reader happened to retire them: 1.76-1.87 GB of "adopted
@@ -10665,7 +10587,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::apply_remote_generators(
                 at = end;
             }
         }
-    #endif
         // the replaced blocks this chunk's gathers read (later launches are
         // ordered after them)
         for (char* p : retired) heap_.free(p);
@@ -10754,7 +10675,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::emit_generators(PendingFa
 template<typename CoordType, typename DataType, typename KernelType>
 bool LevelEliminator<CoordType, DataType, KernelType>::collect_fill_source(
     const BoxState& st, S* dst, std::vector<const void*>& h_src, std::vector<void*>& h_dst, int store) {
-#ifdef H2_HAVE_NVCOMP
     // (store 2: a nonsymmetric matrix's temp4, in the same slots)
     const char* packed = store == 2 ? packed_t4_of(st) : packed_of(st);
     const auto& slots = store == 2 ? st.t4_slots : st.t2t_slots;
@@ -10778,10 +10698,6 @@ bool LevelEliminator<CoordType, DataType, KernelType>::collect_fill_source(
     eliminator_stats().fs_tr_bytes += static_cast<double>(static_cast<size_t>(st.ntot) * r * sizeof(S));
     ++eliminator_stats().fs_tr_sources;
     return true;
-#else
-    (void)st; (void)dst; (void)h_src; (void)h_dst; (void)store;
-    return false;
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -10793,7 +10709,6 @@ bool LevelEliminator<CoordType, DataType, KernelType>::collect_fill_source(
 template<typename CoordType, typename DataType, typename KernelType>
 void LevelEliminator<CoordType, DataType, KernelType>::run_fill_batch(
     const std::vector<const void*>& h_src, const std::vector<void*>& h_dst, cudaStream_t stream) {
-#ifdef H2_HAVE_NVCOMP
     const size_t n = h_src.size();
     if (n == 0) return;
     const size_t span = align_up(n * sizeof(void*));
@@ -10817,12 +10732,8 @@ void LevelEliminator<CoordType, DataType, KernelType>::run_fill_batch(
     }
     check_cuda(cudaStreamSynchronize(stream), "fill sources");
     heap_.free(ptrs);
-#else
-    (void)h_src; (void)h_dst; (void)stream;
-#endif
 }
 
-#ifdef H2_HAVE_NVCOMP
 // ---------------------------------------------------------------------------
 // The adopted blocks a wave is about to read, put back in one batch.  Every
 // block is read once and replaced by that wave, so its packed entry goes with
@@ -11003,7 +10914,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::materialize_from_gather(G
     }
     stats.mat_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
-#endif
 
 // ---------------------------------------------------------------------------
 // The wave's local fill sources, a sub-group at a time: a group's temp2^T is
@@ -11213,7 +11123,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::compress_fill_sources(
 template<typename CoordType, typename DataType, typename KernelType>
 void LevelEliminator<CoordType, DataType, KernelType>::compress_fill_source_set(
     const std::vector<FillSrcRef>& items, cudaStream_t stream, int store, std::vector<BoxState*>* packed_list) {
-#ifdef H2_HAVE_NVCOMP
     const bool into_xnrt = store == 1;
     const size_t D = sizeof(S);
     const bool check = env::check("fillsrc");
@@ -11729,9 +11638,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::compress_fill_source_set(
         group_raw += bytes;
     }
     flush();
-#else
-    (void)items; (void)stream; (void)store; (void)packed_list;
-#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -11815,7 +11721,6 @@ bool LevelEliminator<CoordType, DataType, KernelType>::keep_factor_sources(
     });
     std::vector<size_t> xrs_stage(srcs_in.size(), SIZE_MAX), xrn_stage(srcs_in.size(), SIZE_MAX);
     std::vector<int> xrs_at(srcs_in.size(), -1), xrn_at(srcs_in.size(), -1);
-#ifdef H2_HAVE_NVCOMP
     if (nonsym_ && compress_factors_ >= 1 && !srcs_in.empty()) {
         size_t at = 0;
         std::vector<TransposeItem> tr;
@@ -11905,7 +11810,6 @@ bool LevelEliminator<CoordType, DataType, KernelType>::keep_factor_sources(
             else ++eliminator_stats().xnr_waves_plain;
         }
     }
-#endif
 
     size_t total = 0;
     // One factor of the block: compressed, one span per chunk, end to end,
@@ -11992,9 +11896,7 @@ bool LevelEliminator<CoordType, DataType, KernelType>::keep_factor_sources(
     if (keep_may_split_ && !over && heap_.largest_free() < total && srcs_in.size() > 1) {
         // within the budget, short only of one range for the whole group:
         // the caller tries its halves, each in a block of its own
-#ifdef H2_HAVE_NVCOMP
         if (compressed) xnr_compressor_.release();
-#endif
         keep_retry_smaller_ = true;
         ++eliminator_stats().keep_splits;
         return false;
@@ -12010,9 +11912,7 @@ bool LevelEliminator<CoordType, DataType, KernelType>::keep_factor_sources(
                         kept_.bytes / 1e9, keep_budget_ / 1e9, over ? "over budget" : "no contiguous range");
             std::fflush(stdout);
         }
-#ifdef H2_HAVE_NVCOMP
         if (compressed) xnr_compressor_.release();
-#endif
         rescue_skipped_xnr(true);
         drop_kept(true, "keep failed mid-level");
         keep_failed_ = true;
@@ -12021,9 +11921,7 @@ bool LevelEliminator<CoordType, DataType, KernelType>::keep_factor_sources(
     }
     char* block = heap_.alloc_resident(total, ResidentKind::KeptFactors);
     if (keep_failed_) {  // (the reclaimer dropped the kept store to find this room: a nonsymmetric level)
-#ifdef H2_HAVE_NVCOMP
         if (compressed) xnr_compressor_.release();
-#endif
         heap_.free(block);
         return false;
     }
@@ -12066,14 +11964,12 @@ bool LevelEliminator<CoordType, DataType, KernelType>::keep_factor_sources(
         launch_transpose(reinterpret_cast<const TransposeItem*>(d_list + span_bytes), static_cast<int>(tr.size()), max_tm,
                          max_tn, stream);
     }
-#ifdef H2_HAVE_NVCOMP
     if (compressed) {
         // the gather reads the compressor's staging: it may only go back to
         // the heap once the copy is done
         check_cuda(cudaStreamSynchronize(stream), "kept factors (compressed)");
         xnr_compressor_.release();
     }
-#endif
     for (size_t bi = 0; bi < made.size(); ++bi) {
         const Made& m = made[bi];
         KeptSolveBox kb;
@@ -12156,7 +12052,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::release_owner_sources() {
 // ---------------------------------------------------------------------------
 template<typename CoordType, typename DataType, typename KernelType>
 void LevelEliminator<CoordType, DataType, KernelType>::transpose_kept_xnr() {
-#ifdef H2_HAVE_NVCOMP
     if (pledged_xnr_.empty()) return;
     std::vector<PledgedXnr> todo;
     todo.swap(pledged_xnr_);  // (a throw must not leave them to be tried twice)
@@ -12188,7 +12083,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::transpose_kept_xnr() {
         at = end;
     }
     stats.kx_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-#endif
 }
 
 // One group of pledged boxes.  False means it did not fit, with nothing
@@ -12198,7 +12092,6 @@ template<typename CoordType, typename DataType, typename KernelType>
 bool LevelEliminator<CoordType, DataType, KernelType>::transpose_kept_xnr_group(
     const std::vector<PledgedXnr>& todo, size_t first, size_t last, size_t raw, KeptSolveLevel& kl,
     cudaStream_t stream) {
-#ifdef H2_HAVE_NVCOMP
     const size_t D = sizeof(S);
     auto& stats = eliminator_stats();
     const size_t n = last - first;
@@ -12370,10 +12263,6 @@ bool LevelEliminator<CoordType, DataType, KernelType>::transpose_kept_xnr_group(
     stats.kx_raw_bytes += static_cast<double>(raw);
     stats.kx_stored_bytes += static_cast<double>(total);
     return true;
-#else
-    (void)todo; (void)first; (void)last; (void)raw; (void)kl; (void)stream;
-    return true;
-#endif
 }
 
 // A box whose transpose did not fit on the device: its slots are decompressed
@@ -12383,7 +12272,6 @@ bool LevelEliminator<CoordType, DataType, KernelType>::transpose_kept_xnr_group(
 template<typename CoordType, typename DataType, typename KernelType>
 bool LevelEliminator<CoordType, DataType, KernelType>::kept_xnr_through_host(const PledgedXnr& p,
                                                                              KeptSolveLevel& kl) {
-#ifdef H2_HAVE_NVCOMP
     BoxState& st = *p.st;
     if (packed_of(st) == nullptr || st.t2t_slots.empty()) return false;
     const size_t D = sizeof(S);
@@ -12437,10 +12325,6 @@ bool LevelEliminator<CoordType, DataType, KernelType>::kept_xnr_through_host(con
     ++stats.kx_host;
     ++stats.kx_boxes;
     return true;
-#else
-    (void)p; (void)kl;
-    return false;
-#endif
 }
 
 template<typename CoordType, typename DataType, typename KernelType>
@@ -13676,7 +13560,6 @@ std::unique_ptr<DeviceLevelBlocks<DataType>> LevelEliminator<CoordType, DataType
            reclaim_released_source()) {
     }
     released_sources_.clear();
-#ifdef H2_HAVE_NVCOMP
     // H2_compress_factors: whatever the waves did not read, the transition
     // does - a child's Schur block for a diagonal pair, its near blocks for
     // the rest - and it reads them without testing the pointer, falling back
@@ -13701,7 +13584,6 @@ std::unique_ptr<DeviceLevelBlocks<DataType>> LevelEliminator<CoordType, DataType
         }
         materialize_adopted(want, Context::instance().stream(), MatBuildParent);
     }
-#endif
     const int dim = level_.dimension;
     const int nc = morton::children_per_box(dim);
     const size_t np = parents.size();
@@ -13940,7 +13822,6 @@ std::unique_ptr<DeviceLevelBlocks<DataType>> LevelEliminator<CoordType, DataType
         return last;
     };
 
-#ifdef H2_HAVE_NVCOMP
     // H2_compress_factors: the fill sources of parent p a chunk would put back
     // whole from the packed store (not resident, not put back or restored
     // yet), each once, with their bytes, by Morton.  The walk of the chunk's
@@ -13985,7 +13866,6 @@ std::unique_ptr<DeviceLevelBlocks<DataType>> LevelEliminator<CoordType, DataType
         }
         std::sort(out.begin(), out.end());
     };
-#endif
     // A parent whose fill sources would put back more than a chunk's budget
     // from the packed store goes alone, in passes over Morton ranges of its
     // sources.  GPTune's 900K Matern-3/2 GP on 16 ranks: one level-2
@@ -14022,7 +13902,6 @@ std::unique_ptr<DeviceLevelBlocks<DataType>> LevelEliminator<CoordType, DataType
         // chunk budget for G, P and restored fill sources (the free space is
         // fragmented by the level's blocks)
         const size_t budget = std::min({size_t{2} << 30, (heap_.capacity() - heap_.used()) / 4, heap_.largest_free() / 2});
-#ifdef H2_HAVE_NVCOMP
         if (pass == 0 && scan_put_backs) {   // (the passes of an oversized parent: cut at its first)
             pass_cuts.clear();
             put_backs_of(p0, scan_put);
@@ -14041,7 +13920,6 @@ std::unique_ptr<DeviceLevelBlocks<DataType>> LevelEliminator<CoordType, DataType
                 if (!pass_cuts.empty()) ++stats.tr_parents_in_passes;
             }
         }
-#endif
         const bool in_passes = !pass_cuts.empty();
         const bool first_pass = pass == 0;
         const bool last_pass = pass == pass_cuts.size();
@@ -14136,7 +14014,6 @@ std::unique_ptr<DeviceLevelBlocks<DataType>> LevelEliminator<CoordType, DataType
                 }
                 return s;
             }
-#ifdef H2_HAVE_NVCOMP
             // H2_compress_factors: stored compressed, so put it back whole
             // into a block of this chunk and read it as a resident one.  That
             // is both simpler than gathering its rows out of the slots and
@@ -14198,14 +14075,12 @@ std::unique_ptr<DeviceLevelBlocks<DataType>> LevelEliminator<CoordType, DataType
                     heap_.free(blk);
                 }
             }
-#endif
 
             // restore in this chunk: the skeleton rows of each neighbor with
             // point data here (the only ones a pair of this rank can read)
             Box* sb = s.box;
             if (sb->X_NR.rows != es.ntot || sb->X_NR.cols != s.r || !host_xrr_available(*sb, s.r) ||
                 (nonsym_ && (sb->X_RN.rows != s.r || sb->X_RN.cols != es.ntot || sb->X_RN.lda != s.r))) {
-#ifdef H2_HAVE_NVCOMP
                 if (packed_of(es) != nullptr && es.ntot > 0 && es.r > 0 && !sb->X_NR.is_allocated()) {
                     // (no host copy under packed_restore_: the packed put-back
                     // above found no room, which is the chunking's problem)
@@ -14217,7 +14092,6 @@ std::unique_ptr<DeviceLevelBlocks<DataType>> LevelEliminator<CoordType, DataType
                                              std::to_string(heap_.largest_free() >> 20) + " MB, chunk budget " +
                                              std::to_string(budget >> 20) + " MB)");
                 }
-#endif
                 throw std::runtime_error("LevelEliminator::build_parent: host copy of fill source " +
                                          std::to_string(em) + " missing");
             }
@@ -14376,14 +14250,10 @@ std::unique_ptr<DeviceLevelBlocks<DataType>> LevelEliminator<CoordType, DataType
         auto room_for = [&](size_t p) {
             size_t bytes = buffer_bytes + 2 * restore_bytes + packed_restore_bytes + xrr_rebuild_bytes + chunk_block_bytes;
             if (bytes >= budget) return false;
-#ifdef H2_HAVE_NVCOMP
             if (scan_put_backs) {
                 put_backs_of(p, scan_put);
                 for (const auto& mb : scan_put) bytes += mb.second;
             }
-#else
-            (void)p;
-#endif
             return bytes < budget;
         };
         size_t p1 = p0;
@@ -14757,7 +14627,6 @@ std::unique_ptr<DeviceLevelBlocks<DataType>> LevelEliminator<CoordType, DataType
             fill_i[t].gemm(md, MagmaTrans, MagmaNoTrans, -1.0, 1.0, queue);
         }
         tmarks.mark(stream);
-#ifdef H2_HAVE_NVCOMP
         // H2_compress_factors: this chunk's parent blocks, compressed.  Every
         // block is written by exactly one chunk (the parents are partitioned
         // into contiguous ranges, 0 revisits measured), so a chunk's blocks
@@ -14884,7 +14753,6 @@ std::unique_ptr<DeviceLevelBlocks<DataType>> LevelEliminator<CoordType, DataType
             }
             flush();
         }
-#endif
         // A parent's raw blocks, final after its last pass, leave the card
         // after the transition anyway where they are not packed (a process
         // reduction or a level on the host follows): they go to the host as
@@ -15041,7 +14909,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::release_level_data() {
     owner_recv_count_.clear();
     owner_marks_.clear();
     owner_sent_bytes_.clear();
-#ifdef H2_HAVE_NVCOMP
     close_write_level();
     report_near_sizes();
     eliminator_stats().mat_left += static_cast<int64_t>(packed_schur_.size() + packed_edges_.size());
@@ -15054,7 +14921,6 @@ void LevelEliminator<CoordType, DataType, KernelType>::release_level_data() {
     packed_schur_.clear();
     packed_edges_.clear();
     packed_strides_.clear();
-#endif
     for (auto& kv : edges_) heap_.free(kv.second.ptr);
     edges_.clear();
     for (BoxState& st : states_) {

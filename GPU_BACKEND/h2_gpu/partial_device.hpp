@@ -23,13 +23,10 @@
 
 #ifdef H2_HAVE_GPU
 
+#include "bitcomp_api.hpp"
 #include "core/partial_record_codec.hpp"
 #include "device_kernels.hpp"
 #include "device_solve.hpp"
-
-#ifdef H2_HAVE_NVCOMP
-#include <nvcomp/native/bitcomp.h>
-#endif
 
 #include <mpi.h>
 #include <omp.h>
@@ -77,10 +74,8 @@ struct PartialDeviceSegment {
     size_t nchunks = 0;
     const void** d_srcs = nullptr;
     void** d_dsts = nullptr;
-#ifdef H2_HAVE_NVCOMP
     bitcompHandle_t plan{};
     bool have_plan = false;
-#endif
 };
 
 struct PartialDeviceLevel {
@@ -128,14 +123,12 @@ struct PartialDeviceStore {
     // what the first CB product or entries set up (the kept records stay)
     void release_prepared() {
         DeviceHeap& heap = DeviceHeap::instance();
-#ifdef H2_HAVE_NVCOMP
         for (auto& lv : levels) {
             for (auto& s : lv.segments) {
                 if (s.have_plan) bitcompDestroyPlan(s.plan);
                 s.have_plan = false;
             }
         }
-#endif
         for (char* b : blocks) heap.free(b);
         blocks.clear();
         if (scratch != nullptr) heap.free(scratch);
@@ -580,7 +573,6 @@ bool partial_device_ready(ParallelTree<CoordType, DataType>* tree, int verbosity
         st.scratch_bytes = static_cast<size_t>(scratch);
         st.scratch = heap.alloc_resident(std::max<size_t>(st.scratch_bytes, 1));
         st.bytes += st.scratch_bytes;
-#ifdef H2_HAVE_NVCOMP
         const size_t chunk_elems = std::max<size_t>(1, kRecordChunkBytes / D);
         size_t bi_all = 0;
         for (int l = 2; l <= leaf; ++l) {
@@ -642,9 +634,6 @@ bool partial_device_ready(ParallelTree<CoordType, DataType>* tree, int verbosity
                 s.have_plan = true;
             }
         }
-#else
-        throw std::logic_error("GPU partial CB: compressed records without a compressor");
-#endif
     } else {
         for (int l = 2; l <= leaf; ++l) {
             PartialDeviceLevel& L = st.levels[static_cast<size_t>(l)];
@@ -789,7 +778,6 @@ void partial_device_terms(ParallelTree<CoordType, DataType>* tree, int level, in
     launch_gather(reinterpret_cast<const GatherItemT<S>*>(md + gathers_off), static_cast<int>(gathers.size()), L.max_gather_m,
                   nc, md, stream);
     for (size_t s = 0; s < L.segments.size(); ++s) {
-#ifdef H2_HAVE_NVCOMP
         const PartialDeviceSegment& seg = L.segments[s];
         if (seg.have_plan) {
             bitcompSetStream(seg.plan, stream);
@@ -797,7 +785,6 @@ void partial_device_terms(ParallelTree<CoordType, DataType>* tree, int level, in
                 throw std::runtime_error("GPU partial CB: decompressing a segment's records failed");
             }
         }
-#endif
         for (int k = 0; k < 3; ++k) {
             const auto& b = batches[3 * s + static_cast<size_t>(k)];
             if (b.count() > 0) b.gemm(md, MagmaNoTrans, MagmaNoTrans, DataType(1), DataType(1), queue);
@@ -1405,7 +1392,6 @@ void partial_device_pairs(PartialDeviceWork& work, const std::vector<const Parti
     cudaStream_t stream = work.stream();
     launch_gather(reinterpret_cast<const GatherItemT<S>*>(md + gathers_off), static_cast<int>(gathers.size()), gm, gn, md, stream);
     if (!srcs.empty()) {
-#ifdef H2_HAVE_NVCOMP
         const void** d_srcs = reinterpret_cast<const void**>(md + srcs_off);
         void** d_dsts = reinterpret_cast<void**>(md + dsts_off);
         bitcompHandle_t plan{};
@@ -1416,9 +1402,6 @@ void partial_device_pairs(PartialDeviceWork& work, const std::vector<const Parti
         const bitcompResult_t r = bitcompBatchUncompress(plan, d_srcs, d_dsts);
         bitcompDestroyPlan(plan);
         if (r != BITCOMP_SUCCESS) throw std::runtime_error("GPU partial CB entries: decompressing records failed");
-#else
-        throw std::logic_error("GPU partial CB entries: compressed records without a compressor");
-#endif
     }
     launch_chunk_gather(reinterpret_cast<const ChunkGatherItemT<S>*>(md + chunked_off), static_cast<int>(chunked.size()), cm, cn,
                         md, stream);
@@ -1696,7 +1679,6 @@ void partial_device_shared_pairs(PartialDeviceWork& work, const std::vector<cons
     char* md = work.upload_meta();
     cudaStream_t stream = work.stream();
     if (!srcs.empty()) {
-#ifdef H2_HAVE_NVCOMP
         const void** d_srcs = reinterpret_cast<const void**>(md + srcs_off);
         void** d_dsts = reinterpret_cast<void**>(md + dsts_off);
         bitcompHandle_t plan{};
@@ -1707,11 +1689,6 @@ void partial_device_shared_pairs(PartialDeviceWork& work, const std::vector<cons
         const bitcompResult_t r = bitcompBatchUncompress(plan, d_srcs, d_dsts);
         bitcompDestroyPlan(plan);
         if (r != BITCOMP_SUCCESS) throw std::runtime_error("GPU partial CB entries: decompressing records failed");
-#else
-        (void)srcs_off;
-        (void)dsts_off;
-        throw std::logic_error("GPU partial CB entries: compressed records without a compressor");
-#endif
     }
     launch_gather(reinterpret_cast<const GatherItemT<S>*>(md + gathers_off), static_cast<int>(gathers.size()), gm, gn, md, stream);
     launch_chunk_gather(reinterpret_cast<const ChunkGatherItemT<S>*>(md + chunked_off), static_cast<int>(chunked.size()), cm, cn,

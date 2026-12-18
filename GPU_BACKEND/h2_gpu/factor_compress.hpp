@@ -22,17 +22,14 @@
 // bound lands in [tol/2, tol].  maxabs is per box (a box whose entries are all
 // small must not be compressed to a needlessly tight absolute tolerance).
 //
-// Without H2_HAVE_NVCOMP every entry point reports "unavailable" and the
-// factors are stored uncompressed, exactly as before.
+// In a build without nvCOMP (bitcomp_api.hpp) nothing turns the compression on
+// and the factors are stored uncompressed, exactly as before.
 // =============================================================================
 
+#include "bitcomp_api.hpp"
 #include "gpu_runtime.hpp"
 #include "device_heap.hpp"
 #include "device_kernels.hpp"
-
-#ifdef H2_HAVE_NVCOMP
-#include <nvcomp/native/bitcomp.h>
-#endif
 
 #include <algorithm>
 #include <cmath>
@@ -43,15 +40,6 @@
 
 namespace fmm {
 namespace gpu {
-
-// Whether the build has a compressor at all.
-inline bool factor_compression_built() {
-#ifdef H2_HAVE_NVCOMP
-    return true;
-#else
-    return false;
-#endif
-}
 
 // One box's compressed X_NR inside a kept block.
 // |v| for the device element types (double, and the backend's dcomplex).
@@ -170,14 +158,10 @@ struct SolveXnrWave {
     const void** d_srcs = nullptr;
     void** d_dsts = nullptr;
     size_t raw_bytes = 0;              // uncompressed bytes the wave decompresses to
-#ifdef H2_HAVE_NVCOMP
     bitcompHandle_t plan{};
     bool have_plan = false;
-#endif
     bool empty() const { return boxes.empty(); }
 };
-
-#ifdef H2_HAVE_NVCOMP
 
 #define H2_BK(x)                                                              \
     do {                                                                      \
@@ -423,9 +407,6 @@ private:
     bool have_plan_ = false;
 };
 
-
-#ifdef H2_HAVE_NVCOMP
-
 // Build a wave's plan and upload its pointer arrays.  `temp` is scratch the
 // plan keeps for the compressed headers.
 inline bool build_solve_xnr_wave(SolveXnrWave& w, DeviceHeap& heap, cudaStream_t stream, int* code = nullptr) {
@@ -488,8 +469,6 @@ inline void release_solve_xnr_wave(SolveXnrWave& w) {
     if (w.have_plan) { bitcompDestroyPlan(w.plan); w.have_plan = false; }
 }
 
-#endif  // H2_HAVE_NVCOMP
-
 // Decompress one block on the host (bitcompHost*), for the paths that read
 // the factors there: the host solve fallback and a kept level solved on the
 // host.  The format is the same as the device's.
@@ -523,8 +502,6 @@ inline void decompress_xnr(const char* src, S* dst, const uint32_t* strides, siz
 }
 
 #undef H2_BK
-
-#endif  // H2_HAVE_NVCOMP
 
 }  // namespace gpu
 }  // namespace fmm

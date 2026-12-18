@@ -1048,7 +1048,6 @@ inline void report_xnr_wave_sizes(const DeviceSolveLevel& L, int level) {
 // built once here and reused by every sweep of every solve.
 inline void build_solve_xnr_waves(DeviceSolveLevel& L, const std::vector<int>& order, cudaStream_t stream,
                                   int level) {
-#ifdef H2_HAVE_NVCOMP
     for (size_t w = 0; w < L.waves.size(); ++w) {   // (one segment a wave unless cut below)
         L.waves[w].segs.assign(1, {0, L.waves[w].count});
         L.waves[w].seg0 = w;
@@ -1209,9 +1208,6 @@ inline void build_solve_xnr_waves(DeviceSolveLevel& L, const std::vector<int>& o
         }
       }
     }
-#else
-    (void)L; (void)order; (void)stream;
-#endif
 }
 
 // A level's tables on the device (one block): the other ranks' skeleton
@@ -1714,7 +1710,6 @@ void materialize_host_factors_level(ParallelTree<CoordType, DataType>* tree, int
             // ntot * r elements.  Bring the compressed bytes over (far fewer)
             // and decompress on the host, which uses the same format.
             if (kb.xnr_bytes > 0) {
-#ifdef H2_HAVE_NVCOMP
                 std::vector<char> packed(kb.xnr_bytes);
                 kept_fetch(kl, kb.xnr, kb.xnr_bytes, packed.data(), "host factors (compressed X_NR)");
                 std::vector<DataType> v(static_cast<size_t>(kb.ntot) * r);
@@ -1722,17 +1717,12 @@ void materialize_host_factors_level(ParallelTree<CoordType, DataType>* tree, int
                     packed.data(), reinterpret_cast<typename DeviceScalar<DataType>::type*>(v.data()),
                     kl.chunk_strides.data() + kb.xnr_chunk0, kb.xnr_nchunks);
                 box.X_NR.set_owned(kb.ntot, kb.r, std::move(v), MatrixStorage<DataType>::FULL);
-#else
-                throw std::runtime_error(
-                    "H2 GPU: compressed X_NR on the host needs a build with nvCOMP");
-#endif
             } else
             box.X_NR.set_owned(kb.ntot, kb.r, copy(kb.xnr, static_cast<size_t>(kb.ntot) * r),
                                MatrixStorage<DataType>::FULL);
         }
         if (!box.X_SR.is_allocated()) {
             if (kb.xsr_bytes > 0) {  // H2_compress_factors: compressed like X_NR
-#ifdef H2_HAVE_NVCOMP
                 std::vector<char> packed(kb.xsr_bytes);
                 kept_fetch(kl, kb.xsr, kb.xsr_bytes, packed.data(), "host factors (compressed X_SR)");
                 std::vector<DataType> v(k * r);
@@ -1740,10 +1730,6 @@ void materialize_host_factors_level(ParallelTree<CoordType, DataType>* tree, int
                     packed.data(), reinterpret_cast<typename DeviceScalar<DataType>::type*>(v.data()),
                     kl.chunk_strides.data() + kb.xsr_chunk0, kb.xsr_nchunks);
                 box.X_SR.set_owned(kb.k, kb.r, std::move(v), MatrixStorage<DataType>::FULL);
-#else
-                throw std::runtime_error(
-                    "H2 GPU: compressed X_SR on the host needs a build with nvCOMP");
-#endif
             } else
             box.X_SR.set_owned(kb.k, kb.r, copy(kb.xsr, k * r), MatrixStorage<DataType>::FULL);
         }
@@ -1754,16 +1740,12 @@ void materialize_host_factors_level(ParallelTree<CoordType, DataType>* tree, int
                               uint32_t nchunks = 0) {  // src rows x cols -> cols x rows
             std::vector<DataType> t;
             if (bytes > 0) {
-#ifdef H2_HAVE_NVCOMP
                 std::vector<char> packed(bytes);
                 kept_fetch(kl, src, bytes, packed.data(), "host factors (compressed X_RS / X_RN)");
                 t.resize(rows * cols);
                 decompress_xnr_host<typename DeviceScalar<DataType>::type>(
                     packed.data(), reinterpret_cast<typename DeviceScalar<DataType>::type*>(t.data()),
                     kl.chunk_strides.data() + chunk0, nchunks);
-#else
-                throw std::runtime_error("H2 GPU: compressed X_RS / X_RN on the host needs a build with nvCOMP");
-#endif
             } else {
                 t = copy(src, rows * cols);
             }
@@ -3024,7 +3006,6 @@ public:
     // wave will overwrite was read by the wave before this one, so the
     // decompression stream waits for that read first.
     void prepare_wave_xnr(DeviceSolveLevel& L, size_t w, int step) {
-#ifdef H2_HAVE_NVCOMP
 
         if (!L.xnr_compressed || w >= L.xnr_waves.size()) return;
 
@@ -3087,14 +3068,9 @@ public:
         }
 
         xnr_prev_ = w;
-#else
-
-        (void)L; (void)w; (void)step;
-#endif
 
     }
 
-#ifdef H2_HAVE_NVCOMP
     // Wave `w` into the buffer of its parity, on the decompression stream,
     // once whoever read that buffer last is done with it.
     void xnr_decompress(DeviceSolveLevel& L, size_t w) {
@@ -3173,9 +3149,6 @@ public:
         if (xnr_stream_ == nullptr) return;
         check_cuda(cudaStreamSynchronize(xnr_stream_), "xnr buffers");
     }
-#else
-    void xnr_sync_buffers() {}
-#endif
 
 
     // A level's solve data does not match the tables it was prepared with:

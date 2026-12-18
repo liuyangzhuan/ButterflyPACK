@@ -1050,16 +1050,15 @@ void build_level_blocks(ParallelTree<CoordType, DataType>* tree, int level_numbe
     // as such.  A GPU entry evaluator: none evaluated here - the matvec
     // evaluates each chunk where it reads it (evaluated); otherwise they are
     // evaluated, compressed, and kept compressed on the device and the host
-    // (compressed).  A symmetric kernel only (the transposed products read
-    // the blocks where they are stored), on every rank and level alike.
+    // (compressed; without nvCOMP they stay raw).  A symmetric kernel only
+    // (the transposed products read the blocks where they are stored), on
+    // every rank and level alike.
     H2BlockStorage storage = H2BlockStorage::raw;
     if (tree->compress_h2_blocks && keep && kernel_symmetric(kernel, 0)) {
         if (evaluator.inline_entries() && !evaluator.collective()) {
             storage = H2BlockStorage::evaluated;
-        } else {
-#ifdef H2_HAVE_NVCOMP
-            if (tolerance > 0.0) storage = H2BlockStorage::compressed;
-#endif
+        } else if (factor_compression_built() && tolerance > 0.0) {
+            storage = H2BlockStorage::compressed;
         }
     }
     if (storage != H2BlockStorage::raw) {
@@ -1226,7 +1225,6 @@ void build_level_blocks(ParallelTree<CoordType, DataType>* tree, int level_numbe
             lv.point_table = points.detach(lv.allocations);
             lv.bytes += static_cast<double>(lists_end) + points.bytes();
         }
-#ifdef H2_HAVE_NVCOMP
         if (storage == H2BlockStorage::compressed) {
             // every block evaluated a chunk at a time and compressed: the
             // packed chunks kept on the device (the kept blocks) and copied to
@@ -1327,7 +1325,6 @@ void build_level_blocks(ParallelTree<CoordType, DataType>* tree, int level_numbe
                 c0 = c1;
             }
         }
-#endif
         register_matvec_level<S>(level, lv, [&](size_t i) { return blocks[i].box; },
                                  [&](size_t i) { return blocks[i].near; }, [&](size_t i) { return blocks[i].source; },
                                  [&](size_t i) { return blocks[i].n; }, block_ptr, symmetric, stream);
