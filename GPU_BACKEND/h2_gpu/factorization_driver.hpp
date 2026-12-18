@@ -396,6 +396,7 @@ public:
     }
     bool pressure_seen_ = false;   // a level packed or chunked for room: memory is tight from here on
     void stage_solve_factors(int lvl, bool announce, MPI_Comm level_comm) {
+        if (!color_gpu_enabled()) return;   // (a GPU build also runs where there is no GPU)
         // the host arenas' next chunks pin while the level sketches (H2 host staging (c2))
         pinned_chunk_pool().pin_ahead();
         DeviceSolveStore& store = device_solve_store();
