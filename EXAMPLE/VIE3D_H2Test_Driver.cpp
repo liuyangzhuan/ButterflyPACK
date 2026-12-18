@@ -764,6 +764,41 @@ inline void C_FuncIdentityPrecon(char const *trans, int *nin, int *nout, int *nv
   for (int64_t i=0; i<cnt; i++) xout[i] = xin[i];
 }
 
+// --precon 3 with --format_s2s 7: an iterative solve (iter_solver) whose
+// operator is a second, compression-only H2 of the S2S operator at tol_comp,
+// preconditioned by the S2S H2 factored at tol_comp_s2s (as
+// Matern2D_H2Test_Driver does).  Both are complex symmetric (sym 1).  With
+// --n_iter 0 the operator is not built and the solution is x0 = M^{-1} b.
+struct S2SIterativeSolve {
+  F2Cptr bmat_op, option_op, stats_op, ptree_op;
+  F2Cptr bmat_pre, option_pre, stats_pre, ptree_pre;
+  int verbosity = 0;
+};
+
+inline void S2SNonTransposedOnly(char const *trans, const char *what) {
+  if (trans[0] != 'N') {
+    std::cerr << what << ": only the non-transposed product is supported" << std::endl;
+    MPI_Abort(MPI_COMM_WORLD, 3);
+  }
+}
+
+inline void C_FuncS2SOperator(char const *trans, int *nin, int *nout, int *nvec, _Complex double const *xin, _Complex double *xout, C2Fptr quant) {
+  S2SIterativeSolve *P = static_cast<S2SIterativeSolve *>(quant);
+  S2SNonTransposedOnly(trans, "the compression-only S2S operator");
+  z_c_bpack_set_I_option(&P->option_op, "verbosity", -1);  // (no banner a product)
+  z_c_bpack_mult(trans, xin, xout, nin, nout, nvec, &P->bmat_op, &P->option_op, &P->stats_op, &P->ptree_op);
+  z_c_bpack_set_I_option(&P->option_op, "verbosity", P->verbosity);
+}
+
+inline void C_FuncS2SPrecon(char const *trans, int *nin, int *nout, int *nvec, _Complex double const *xin, _Complex double *xout, C2Fptr quant) {
+  S2SIterativeSolve *P = static_cast<S2SIterativeSolve *>(quant);
+  S2SNonTransposedOnly(trans, "the S2S H2 preconditioner");
+  vector<_Complex double> rhs(xin, xin + static_cast<int64_t>(*nin) * (*nvec));  // (solve takes a mutable rhs)
+  z_c_bpack_set_I_option(&P->option_pre, "verbosity", -1);
+  z_c_bpack_solve(xout, rhs.data(), nin, nvec, &P->bmat_pre, &P->option_pre, &P->stats_pre, &P->ptree_pre);
+  z_c_bpack_set_I_option(&P->option_pre, "verbosity", P->verbosity);
+}
+
 
 
 // This example uses Chebshev interpolation from WENO to compute the phase and amplitudes, and then use entry evaluation to compute the hodbf
@@ -1602,6 +1637,88 @@ if(myrank==master_rank){
           perms_bf, perms_bf + Npo, quant_ptr_bf_s2s->_Hperm.begin());
     }
 
+    // --precon 3: the forward operator of the iterative solve, a compression-only
+    // H2 (precon 2) of the same S2S operator at tol_comp; bmat_bf_s2s, factored
+    // at tol_comp_s2s, preconditions it.  Built here, before bmat_bf_s2s's
+    // entries, while the distributed path still holds its inputs.  Format 7
+    // only: for the other formats z_c_bpack_solve itself iterates with precon 3.
+    // Nothing is solved with scaleGreen 1.
+    double precon_mode_d = 1.0;
+    z_c_bpack_getoption(&option_bf, "precon", &precon_mode_d);
+    const bool iterative_s2s = format_s2s == 7 && scaleGreen != 1 && std::lround(precon_mode_d) == 3;
+    // --n_iter 0: no iterations, so no operator: the solution is x0 = M^{-1} b
+    // with the point source (for operators too large to compress at tol_comp)
+    double n_iter_d = 0.0;
+    z_c_bpack_getoption(&option_bf, "n_iter", &n_iter_d);
+    const bool build_op_s2s = iterative_s2s && std::lround(n_iter_d) > 0;
+    F2Cptr bmat_op = nullptr, option_op = nullptr, stats_op = nullptr;
+    F2Cptr msh_op = nullptr, kerquant_op = nullptr, ptree_op = nullptr;
+    if (iterative_s2s && tol_s2s <= 0) {
+      throw std::invalid_argument("--precon 3 needs --tol_comp_s2s (the preconditioner) besides --tol_comp (the operator)");
+    }
+    if (build_op_s2s) {
+      double op_gpu = 0.0;
+      z_c_bpack_getoption(&option_bf, "H2_use_gpu", &op_gpu);
+      if (op_gpu > 0) {
+        throw std::invalid_argument("--precon 3 builds the operator H2 on the CPU only: use H2_use_gpu 0");
+      }
+      z_c_bpack_copyoption(&option_bf, &option_op);
+      z_c_bpack_set_D_option(&option_op, "tol_comp", tol_comp_step1);
+      z_c_bpack_set_I_option(&option_op, "precon", 2);
+      z_c_bpack_createstats(&stats_op);
+      z_c_bpack_createptree(&size, groups, &Fcomm, &ptree_op);
+      if (distributed64 == 1) {
+        int bounds_provided = 1;
+        const double global_bounds[6] = {
+            x0min, x0max, y0min, y0max, z0min, z0max};
+        int64_t internal_local_op = 0;
+        z_c_bpack_construct_init_distributed64(
+            &Npo_s2s_64, &input_count_s2s, &Ndim, input_ids_s2s.data(),
+            input_coordinates_s2s.data(), &bounds_provided, global_bounds,
+            &internal_local_op, &bmat_op, &option_op, &stats_op,
+            &msh_op, &kerquant_op, &ptree_op);
+        int64_t layout_op[4], layout_pre[4];
+        z_c_bpack_get_distributed_layout64(&bmat_op, &layout_op[0], &layout_op[1], &layout_op[2], &layout_op[3]);
+        z_c_bpack_get_distributed_layout64(&bmat_bf_s2s, &layout_pre[0], &layout_pre[1], &layout_pre[2], &layout_pre[3]);
+        if (!std::equal(layout_op, layout_op + 4, layout_pre)) {
+          throw std::runtime_error("the operator and preconditioner H2 layouts differ");
+        }
+      } else {
+        int nlevel_op = 0;
+        int tree_op[1] = {Npo};
+        vector<int> perms_op(Npo);
+        int myseg_op = 0;
+        z_c_bpack_construct_init(
+            &Npo, &Ndim, data_geo.data(), nns_ptr_s2s, &nlevel_op, tree_op,
+            perms_op.data(), &myseg_op, &bmat_op, &option_op,
+            &stats_op, &msh_op, &kerquant_op, &ptree_op,
+            &C_FuncDistmn_BF, &C_FuncNearFar_BF, quant_ptr_bf_s2s);
+        if (myseg_op != myseg_s2s || !std::equal(perms_op.begin(), perms_op.end(), perms_bf)) {
+          throw std::runtime_error("the operator and preconditioner H2 layouts differ");
+        }
+      }
+      if (myrank == master_rank) {
+        std::cout << "\n\nCompressing the scatterer-scatterer operator (compression-only H2, tol_comp "
+                  << tol_comp_step1 << "): " << std::endl;
+      }
+      if (distributed64 == 1) {
+        z_c_bpack_construct_element_compute_distributed64(
+            &bmat_op, &option_op, &stats_op, &msh_op, &kerquant_op,
+            &ptree_op, &C_FuncZmn_BF_S2S64, &C_FuncZmnBlock_BF_S2S64,
+            quant_ptr_bf_s2s);
+      } else {
+        z_c_bpack_construct_element_compute(
+            &bmat_op, &option_op, &stats_op, &msh_op, &kerquant_op,
+            &ptree_op, &C_FuncZmn_BF_S2S, &C_FuncZmnBlock_BF_S2S,
+            quant_ptr_bf_s2s);
+      }
+      z_c_bpack_factor(&bmat_op, &option_op, &stats_op, &ptree_op, &msh_op);  // (precon 2: compresses)
+      if (myrank == master_rank) {
+        std::cout << "\n\nFactoring the scatterer-scatterer preconditioner (tol_comp_s2s "
+                  << tol_s2s << "): " << std::endl;
+      }
+    }
+
 	  z_c_bpack_printoption(&option_bf,&ptree_bf);
 #ifdef BPACK_EXAMPLE_GPU
     double h2_use_gpu = 0.0, hodlr_use_gpu = 0.0;
@@ -1720,7 +1837,49 @@ if(myrank==master_rank){
 
 
     if(myrank==master_rank)std::cout<<"\n\nSolving the volume IE: "<<std::endl;
+    // the coordinates and the global grid index of local point i
+    auto local_point = [&](int i, const double*& xyz, int64_t& i_glo) {
+      if (distributed64 == 1) {
+        xyz = input_coordinates_s2s.data() + static_cast<size_t>(i) * Ndim;
+        i_glo = v_sub2glo_local[static_cast<size_t>(i)];
+      } else {
+        int i_new_loc = i+1;
+        int i_old = 0;
+        z_c_bpack_new2old(&msh_bf_s2s,&i_new_loc,&i_old);
+        xyz = data_geo.data() + static_cast<size_t>(i_old - 1) * Ndim;
+        i_glo = v_sub2glo[static_cast<size_t>(i_old - 1)];
+      }
+    };
     vector<_Complex double> b_s(myseg_s2s*nvec,{1.0,0.0});
+    if (iterative_s2s) {
+      // --precon 3: a point source f = delta(x - x0) at the grid point nearest
+      // the domain's center (the lowest grid index on ties)
+      struct { double distance; int index; } nearest = {
+          std::numeric_limits<double>::max(), std::numeric_limits<int>::max()};
+      const double center[3] = {0.5*(x0min+x0max), 0.5*(y0min+y0max), 0.5*(z0min+z0max)};
+      for (int i=0; i<myseg_s2s; i++){
+        const double* xyz = nullptr;
+        int64_t i_glo = 0;
+        local_point(i, xyz, i_glo);
+        const double d = std::sqrt(pow(xyz[0]-center[0],2) + pow(xyz[1]-center[1],2) + pow(xyz[2]-center[2],2));
+        if (d < nearest.distance || (d == nearest.distance && i_glo < nearest.index)) {
+          nearest.distance = d;
+          nearest.index = static_cast<int>(i_glo);
+        }
+      }
+      MPI_Allreduce(MPI_IN_PLACE, &nearest, 1, MPI_DOUBLE_INT, MPI_MINLOC, MPI_COMM_WORLD);
+      std::fill(b_s.begin(), b_s.end(), 0.0);
+      for (int i=0; i<myseg_s2s; i++){
+        const double* xyz = nullptr;
+        int64_t i_glo = 0;
+        local_point(i, xyz, i_glo);
+        if (i_glo == nearest.index) {
+          for (int nth=0; nth<nvec; nth++) b_s[i+nth*myseg_s2s] = 1.0;
+          std::cout << "point source at grid index " << i_glo << ", (" << xyz[0] << ", " << xyz[1] << ", "
+                    << xyz[2] << ")" << std::endl;
+        }
+      }
+    }
 
     // for (int i=0; i<myseg_s2s; i++){
     //   int i_new_loc = i+1;
@@ -1737,6 +1896,52 @@ if(myrank==master_rank){
 
     if(scaleGreen==1){
       // throw error!
+    }else if(iterative_s2s && !build_op_s2s){
+      const double t_start = MPI_Wtime();
+      z_c_bpack_solve(x_s.data(),b_s.data(),&myseg_s2s,&nvec,&bmat_bf_s2s,&option_bf,&stats_bf_s2s,&ptree_bf);
+      if(myrank==master_rank){
+        std::cout << "direct solve x = M^{-1} b (n_iter 0: no operator, no iterations): "
+                  << MPI_Wtime() - t_start << " s" << std::endl;
+      }
+    }else if(iterative_s2s){
+      double verbosity_d = 0.0;
+      z_c_bpack_getoption(&option_bf, "verbosity", &verbosity_d);
+      S2SIterativeSolve P{bmat_op, option_op, stats_op, ptree_op,
+                          bmat_bf_s2s, option_bf, stats_bf_s2s, ptree_bf,
+                          static_cast<int>(std::lround(verbosity_d))};
+      // ||A_op x - b|| / ||b|| with the compression-only operator
+      auto relative_residual = [&](const vector<_Complex double>& x) {
+        vector<_Complex double> ax(x.size());
+        C_FuncS2SOperator("N", &myseg_s2s, &myseg_s2s, &nvec, x.data(), ax.data(), &P);
+        double sums[2] = {0.0, 0.0};
+        for (size_t i = 0; i < ax.size(); ++i) {
+          const _Complex double r = ax[i] - b_s[i];
+          sums[0] += __real__ r * __real__ r + __imag__ r * __imag__ r;
+          sums[1] += __real__ b_s[i] * __real__ b_s[i] + __imag__ b_s[i] * __imag__ b_s[i];
+        }
+        MPI_Allreduce(MPI_IN_PLACE, sums, 2, MPI_DOUBLE, MPI_SUM, MPI_COMM_WORLD);
+        return std::sqrt(sums[0] / sums[1]);
+      };
+      double t_start = MPI_Wtime();
+      C_FuncS2SPrecon("N", &myseg_s2s, &myseg_s2s, &nvec, b_s.data(), x_s.data(), &P);  // x0 = M^{-1} b
+      double t_direct = MPI_Wtime() - t_start;
+      const double residual_direct = relative_residual(x_s);
+      if(myrank==master_rank){
+        std::cout << "direct solve x0 = M^{-1} b: " << t_direct << " s, ||A_op x0 - b||/||b|| = "
+                  << std::scientific << residual_direct << std::defaultfloat << std::endl;
+      }
+      F2Cptr kerquant_iter = nullptr;
+      t_start = MPI_Wtime();
+      z_c_bpack_iter_usermatvec_precon(
+          x_s.data(), b_s.data(), &myseg_s2s, &nvec, &option_bf, &stats_bf_s2s,
+          &ptree_bf, &kerquant_iter, &C_FuncS2SOperator, &C_FuncS2SPrecon, &P);
+      const double t_iterative = MPI_Wtime() - t_start;
+      const double residual_iterative = relative_residual(x_s);
+      if(myrank==master_rank){
+        std::cout << "preconditioned iterative solve: " << t_iterative << " s, ||A_op x - b||/||b|| = "
+                  << std::scientific << residual_iterative << std::defaultfloat << std::endl;
+      }
+      if (kerquant_iter != nullptr) z_c_bpack_deletekernelquant(&kerquant_iter);
     }else{
       z_c_bpack_solve(x_s.data(),b_s.data(),&myseg_s2s,&nvec,&bmat_bf_s2s,&option_bf,&stats_bf_s2s,&ptree_bf);
 
@@ -1776,6 +1981,35 @@ if(myrank==master_rank){
       }
     }
     MPI_Allreduce(MPI_IN_PLACE,x_v_glo.data(), N*nvec, MPI_C_DOUBLE_COMPLEX, MPI_SUM, MPI_COMM_WORLD);
+
+    if (iterative_s2s) {
+      // the solution u in grid order, for plots: nx, ny, nz (int), h (double), u
+      vector<_Complex double> u_glo(static_cast<size_t>(N) * nvec, 0.0);
+      for (int i=0; i<myseg_s2s; i++){
+        const double* xyz = nullptr;
+        int64_t i_glo = 0;
+        local_point(i, xyz, i_glo);
+        for (int nth=0; nth<nvec; nth++) u_glo[i_glo+static_cast<int64_t>(nth)*N] = x_s[i+nth*myseg_s2s];
+      }
+      MPI_Reduce(myrank == master_rank ? MPI_IN_PLACE : u_glo.data(), u_glo.data(), N*nvec,
+                 MPI_C_DOUBLE_COMPLEX, MPI_SUM, master_rank, MPI_COMM_WORLD);
+      if (myrank == master_rank) {
+        const int nx = static_cast<int>(std::lround((x0max-x0min)/h));
+        const int ny = static_cast<int>(std::lround((y0max-y0min)/h));
+        const int nz = static_cast<int>(std::lround((z0max-z0min)/h));
+        const string filename = "./u_precon3_n" + std::to_string(nx) + "_omega" + my::to_string(w)
+                              + (build_op_s2s ? "_tolop" + my::to_string(tol_comp_step1) : string("_niter0"))
+                              + "_tolpre" + my::to_string(tol_s2s) + ".bin";
+        FILE* fu = fopen(filename.c_str(), "wb");
+        fwrite(&nx, sizeof(int), 1, fu);
+        fwrite(&ny, sizeof(int), 1, fu);
+        fwrite(&nz, sizeof(int), 1, fu);
+        fwrite(&h, sizeof(double), 1, fu);
+        fwrite(u_glo.data(), sizeof(_Complex double), static_cast<size_t>(N) * nvec, fu);
+        fclose(fu);
+        std::cout << "wrote " << filename << std::endl;
+      }
+    }
 
     // dump x_v_glo for offline cross-format comparison
     if (myrank == master_rank) {
@@ -1876,6 +2110,13 @@ if(myrank==master_rank){
     z_c_bpack_deletemesh(&msh_bf_s2s);
     if(format_s2s!=7) z_c_bpack_deletekernelquant(&kerquant_bf_s2s);
     z_c_bpack_delete(&bmat_bf_s2s);
+    if (build_op_s2s) {
+      z_c_bpack_deletestats(&stats_op);
+      z_c_bpack_deletemesh(&msh_op);
+      z_c_bpack_delete(&bmat_op);
+      z_c_bpack_deleteproctree(&ptree_op);
+      z_c_bpack_deleteoption(&option_op);
+    }
 #ifdef BPACK_EXAMPLE_GPU
     vie3d_gpu_release();
 #endif
