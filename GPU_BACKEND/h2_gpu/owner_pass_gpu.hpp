@@ -18,7 +18,7 @@
 #include "core/factorization.hpp"  // the tree and box types
 #include "gpu_runtime.hpp"
 
-#include <omp.h>
+#include "core/omp_runtime.hpp"
 
 #include <chrono>
 #include <cstring>

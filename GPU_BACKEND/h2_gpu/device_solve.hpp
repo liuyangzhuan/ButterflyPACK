@@ -53,7 +53,7 @@
 #include "factor_compress.hpp"
 
 #include <mpi.h>
-#include <omp.h>
+#include "core/omp_runtime.hpp"
 
 #include <algorithm>
 #include <chrono>

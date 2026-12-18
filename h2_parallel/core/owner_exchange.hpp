@@ -34,7 +34,7 @@
 #include <vector>
 #include <array>
 #include <mpi.h>
-#include <omp.h>
+#include "omp_runtime.hpp"
 
 #include "tree_impl.hpp"
 #include "serialization.hpp"

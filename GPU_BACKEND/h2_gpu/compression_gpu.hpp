@@ -34,7 +34,7 @@
 #include "h2_matvec_store.hpp"
 #include "host_copier.hpp"
 
-#include <omp.h>
+#include "core/omp_runtime.hpp"
 
 #include <algorithm>
 #include <chrono>

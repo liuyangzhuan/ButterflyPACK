@@ -25,7 +25,7 @@
 #include <vector>
 
 #include <mpi.h>
-#include <omp.h>
+#include "omp_runtime.hpp"
 #include <sched.h>
 
 #include "factorization.hpp"

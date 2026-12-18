@@ -18,7 +18,7 @@
 
 #include "gpu_runtime.hpp"
 
-#include <omp.h>
+#include "core/omp_runtime.hpp"
 #include <sys/mman.h>
 
 #include <algorithm>

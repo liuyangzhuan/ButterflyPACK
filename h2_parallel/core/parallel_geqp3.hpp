@@ -30,7 +30,7 @@
 #include <string>
 #include <type_traits>
 #include <vector>
-#include <omp.h>
+#include "omp_runtime.hpp"
 #include "blas_declare.hpp"
 
 extern "C" {

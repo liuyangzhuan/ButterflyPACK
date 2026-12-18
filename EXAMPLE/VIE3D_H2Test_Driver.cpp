@@ -20,7 +20,9 @@
 #include <vector>
 #include <atomic>
 #include <mpi.h>
+#ifdef _OPENMP
 #include <omp.h>
+#endif
 // #include <complex.h>
 
 #include <sstream>
@@ -506,10 +508,14 @@ void assemble_fromD1D2Tau_block_s2s(
   const int64_t num_entries = static_cast<int64_t>(nr) * nc;
   // These callbacks are usually small. Two threads help past this crossover;
   // larger teams lose to fork/join overhead, and nested H2 regions stay serial.
+#ifdef _OPENMP
   const int callback_threads =
       !omp_in_parallel() && omp_get_max_threads() > 1 && num_entries >= 512
           ? 2
           : 1;
+#else
+  const int callback_threads = 1;
+#endif
 
   #pragma omp parallel for schedule(static) num_threads(callback_threads) if(callback_threads > 1)
   for (int idxc = 0; idxc < nc; ++idxc) {

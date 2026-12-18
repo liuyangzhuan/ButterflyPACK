@@ -50,7 +50,7 @@
 #include "core/partial_record_codec.hpp"
 #include "partial_device.hpp"
 
-#include <omp.h>
+#include "core/omp_runtime.hpp"
 
 #include <algorithm>
 #include <array>
