@@ -16,6 +16,7 @@ The installation uses CMake. You may need "bash" for the build process. The base
 - `-Denable_fftw=ON` enables FFTW support, used by the FFT-based circulant path for translational-invariant tensor blocks. CMake either finds FFTW through `find_package(FFTW)` or uses `TPL_FFTW_LIBRARIES`.
 - ZFP support is enabled by providing `-DTPL_ZFP_LIBRARIES=...` and `-DTPL_ZFP_INCLUDE=...`. 
 - PARPACK support is enabled by providing `-DTPL_ARPACK_LIBRARIES=...`. 
+- `-Denable_examples=OFF` builds and installs only the library, without the examples in EXAMPLE (default ON).
 
 ### With MPI
 For an installation with GNU compiliers, do:
