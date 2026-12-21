@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       openmpi-bin libopenmpi-dev libopenblas-pthread-dev libscalapack-openmpi-dev libfftw3-dev libfftw3-mpi-dev \
   && rm -rf /var/lib/apt/lists/*
 # Version of ButterflyPACK: a commit, a tag or a branch
-ARG BPACK_REF=b52927beec97ee52913d400f2b0ec362f7db7691
+ARG BPACK_REF=v5.1.0
 ARG JOBS=4
 RUN mkdir -p /src && curl -fsSL https://github.com/liuyangzhuan/ButterflyPACK/archive/${BPACK_REF}.tar.gz \
   | tar -xz -C /src --strip-components=1

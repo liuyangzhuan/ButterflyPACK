@@ -6,7 +6,7 @@ A launch like
 
 ```bash
 export OMP_PROC_BIND=spread OMP_PLACES=cores OMP_NUM_THREADS=16
-export LD_PRELOAD="$TCMALLOC/libtcmalloc.so:$BUILD/libbutterflypack.so.5.0.0"   # wrong
+export LD_PRELOAD="$TCMALLOC/libtcmalloc.so:$BUILD/libbutterflypack.so.5.1.0"   # wrong
 srun -n 8 -c 32 --cpu-bind=cores /usr/bin/time ./cvie3d_t_so ...
 ```
 
@@ -38,7 +38,7 @@ threads shared one core. With correct placement it is faster.
 application, after any wrapper:
 
 ```bash
-PRELOAD="$TCMALLOC/libtcmalloc.so:$BUILD/libbutterflypack.so.5.0.0"
+PRELOAD="$TCMALLOC/libtcmalloc.so:$BUILD/libbutterflypack.so.5.1.0"
 srun -n 8 -c 32 --cpu-bind=cores /usr/bin/time env LD_PRELOAD="$PRELOAD" ./cvie3d_t_so ...
 ```
 

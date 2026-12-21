@@ -28,7 +28,7 @@
 # H2_COMPRESS (H2_compress_factors), BDIAG_OVERLAP (restricted additive Schwarz), HODLR_GPU, BDIAG_KNN, EXTRA_ARGS,
 # CHECK (BPACK_CHECK), HEAP_FRACTION (BPACK_GPU_HEAP_FRACTION), BUDGET_MB (BPACK_MD_SLOT_BUDGET_MB), TAG,
 # OUTDIR (logs and field slices; default the submit directory), FROZEN (a directory with copies of cvie3d_t_so and
-# libbutterflypack.so.5.0.0 to run instead of the build), REPO.
+# libbutterflypack.so.5.1.0 to run instead of the build), REPO.
 # Build: build_gpu (enable_h2_gpu ON, sequential OpenBLAS).
 set -u
 module load PrgEnv-gnu cray-fftw cudatoolkit craype-accel-nvidia80 >/dev/null 2>&1
@@ -45,9 +45,9 @@ else
   repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 fi
 if [[ -n "${FROZEN:-}" ]]; then
-  EXE=$FROZEN/cvie3d_t_so; LIB=$FROZEN/libbutterflypack.so.5.0.0
+  EXE=$FROZEN/cvie3d_t_so; LIB=$FROZEN/libbutterflypack.so.5.1.0
 else
-  EXE=$repo/build_gpu/EXAMPLE/cvie3d_t_so; LIB=$repo/build_gpu/libbutterflypack.so.5.0.0
+  EXE=$repo/build_gpu/EXAMPLE/cvie3d_t_so; LIB=$repo/build_gpu/libbutterflypack.so.5.1.0
 fi
 OUTDIR=${OUTDIR:-${SLURM_SUBMIT_DIR:-$PWD}}
 cd $OUTDIR

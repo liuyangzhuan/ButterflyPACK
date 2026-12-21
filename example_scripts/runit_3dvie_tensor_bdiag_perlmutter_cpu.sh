@@ -29,7 +29,7 @@
 # (omp: the OpenMP-threaded OpenBLAS preloaded, 17% faster H2 blocks | seq: the build's sequential one),
 # EXTRA_ARGS, EXTRA_PRELOAD, WRAP (a launcher before the application, e.g. a perf wrapper), TAG, OUTDIR (logs and
 # field slices; default the submit directory), FROZEN (a directory with copies of cvie3d_t_so and
-# libbutterflypack.so.5.0.0 to run instead of the build), REPO.
+# libbutterflypack.so.5.1.0 to run instead of the build), REPO.
 # Build: a CPU-only build in build_cpu (enable_parsec OFF, enable_h2_gpu OFF, TPL_BLAS_LIBRARIES and
 # TPL_LAPACK_LIBRARIES the sequential OpenBLAS in /global/cfs/cdirs/m2957/lib/lib/PrgEnv-gnu/OpenBLAS_sequential);
 # its TPLs need the cudatoolkit module at run time (CPU nodes have libcuda).
@@ -49,9 +49,9 @@ else
   repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 fi
 if [[ -n "${FROZEN:-}" ]]; then
-  EXE=$FROZEN/cvie3d_t_so; LIB=$FROZEN/libbutterflypack.so.5.0.0
+  EXE=$FROZEN/cvie3d_t_so; LIB=$FROZEN/libbutterflypack.so.5.1.0
 else
-  EXE=$repo/build_cpu/EXAMPLE/cvie3d_t_so; LIB=$repo/build_cpu/libbutterflypack.so.5.0.0
+  EXE=$repo/build_cpu/EXAMPLE/cvie3d_t_so; LIB=$repo/build_cpu/libbutterflypack.so.5.1.0
 fi
 OUTDIR=${OUTDIR:-${SLURM_SUBMIT_DIR:-$PWD}}
 cd $OUTDIR

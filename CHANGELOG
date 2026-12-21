@@ -1,3 +1,44 @@
+Version 5.1.0: Released Dec 20, 2026
+===================================
+- GPU (NVIDIA, double precision real and complex):
+  - Added GPU support for H2 with the color and communication-avoiding (CA) algorithms: construction, factorization, solve and multiplication (option H2_use_gpu)
+  - Added GPU support for symmetric and nonsymmetric HODLR: construction, factorization, solve and multiplication (option HODLR_use_gpu)
+  - Added GPU support for butterfly and low-rank blocks: construction from entries or matvecs, multiplication and entry extraction
+  - Added user-supplied GPU evaluators of the matrix entries from C++, C, Fortran and Python (doc/gpu_kernels.md)
+  - Added lossy compression of the H2 factors on the GPU with nvCOMP (option H2_compress_factors)
+  - Added CMake option enable_h2_gpu; requires MPI, CUDA and MAGMA, with nvCOMP and NCCL optional
+- H2:
+  - Improved time and memory of the factorization by streamed sketching and on-demand Schur complement updates (options H2_use_sketch and H2_lazy_schur)
+  - Improved the CA algorithm by staged halo exchange and asynchronous component ownership (options H2_CA_staged_halo and H2_CA_owner_component)
+  - Improved OpenMP performance at the coarse levels
+  - Added support for unstructured points and any number of MPI processes (option H2_unstructured, color algorithm only)
+  - Added support for nonsymmetric matrices (sym=0 with H2_unstructured=1)
+  - Added partial factorization with a compressed Schur complement (option H2_partial, doc/h2_partial_factorization.md)
+  - Added LU factorization of the diagonal blocks (option H2_XRR_factor) and an absolute compression tolerance (option H2_s_op)
+  - Added c_bpack_inv_mult for H2, and transposed multiplication and inverse multiplication
+- H-tensor:
+  - Improved time and memory of the matvec
+  - Reduced the number of matvecs per TFQMR iteration from three to two
+  - Added block-diagonal and restricted additive Schwarz preconditioners with H2 blocks in the 3D VIE tensor driver
+- HODLR/HODBF/HSS-BF/Hmat/BLR:
+  - Improved memory and setup time of HSS-BF when used without factorization
+  - Changed the default of knn_near_para from 20 to 3 to speed up the nearest neighbor search
+  - Fixed HSS-BF construction with tree-based sampling (forwardN15flag=3)
+  - Fixed crashes in the redistribution of blocks with fewer rows than processes
+- General:
+  - Added an interface with distributed input points and 64-bit indices for H2, HODLR/HODBF, Hmat, HSS-BF and BLR (c_bpack_construct_init_distributed64); problem sizes above 2^31 are supported for H2 only
+  - Added C interface for standalone B+ matrices (c_bp_*, doc/BP_C_interface.md)
+  - Added interfaces for using H2, HODLR and butterfly as compressed fronts in STRUMPACK, on CPUs and GPUs
+  - Added option gmres_restart
+  - Added CMake option enable_examples; with OFF only the library is built and installed
+  - Added C++ drivers for EMSURF, butterfly, 2D Laplace and Helmholtz VIE, and Gaussian kernels
+  - Added a container for the artifact evaluation of the IPDPS 2027 paper on H2 (example_scripts/ipdps27)
+  - Fixed builds without OpenMP or MPI, and with OpenBLAS versions that lack batched GEMM
+  - Fixed the installed CMake package, which named library targets that no longer exist; the target is ButterflyPACK::butterflypack
+  - Fixed a hang in the entry evaluation with elem_extract=1 and tree-based sampling (forwardN15flag=3)
+  - Fixed 32-bit integer overflows in the clustering and the 3D VIE drivers for very large problems
+
+
 Version 5.0.0: Released Aug 22, 2026
 ===================================
 - H-tensor: 
