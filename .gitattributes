@@ -1,0 +1,3 @@
+# Files kept in the repository but left out of release archives
+# (git archive and the source downloads GitHub makes for a tag)
+GPU_BACKEND/h2_gpu/GPU_CA_PLAN.md export-ignore
