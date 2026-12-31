@@ -165,9 +165,10 @@ subroutine Zelem_EMSURF(m,n,value,quant)
 								imp1=imp1+ianl1
 								imp2=imp2+ianl2
 							else
-								imp=imp+wn(j)*exp(-BPACK_junit*quant%wavenum*distance)/distance
-								imp1=imp1+quant%ng1(j)*wn(j)*exp(-BPACK_junit*quant%wavenum*distance)/distance
-								imp2=imp2+quant%ng2(j)*wn(j)*exp(-BPACK_junit*quant%wavenum*distance)/distance
+								! same triangle: the analytic term above is the whole static integral of 1/R, the other points add the remainder
+								imp=imp+wn(j)*(exp(-BPACK_junit*quant%wavenum*distance)-1.0d0)/distance
+								imp1=imp1+quant%ng1(j)*wn(j)*(exp(-BPACK_junit*quant%wavenum*distance)-1.0d0)/distance
+								imp2=imp2+quant%ng2(j)*wn(j)*(exp(-BPACK_junit*quant%wavenum*distance)-1.0d0)/distance
 							endif
 						enddo
 						imp3=imp-imp1-imp2
@@ -513,9 +514,10 @@ subroutine Zelem_EMSURF_oneblock(nn1,inter_map,allrows, allcols, alldat_loc, row
 									imp1=imp1+ianl1
 									imp2=imp2+ianl2
 								else
-									imp=imp+wn(j)*exp(-BPACK_junit*quant%wavenum*distance)/distance
-									imp1=imp1+quant%ng1(j)*wn(j)*exp(-BPACK_junit*quant%wavenum*distance)/distance
-									imp2=imp2+quant%ng2(j)*wn(j)*exp(-BPACK_junit*quant%wavenum*distance)/distance
+									! same triangle: the analytic term above is the whole static integral of 1/R, the other points add the remainder
+									imp=imp+wn(j)*(exp(-BPACK_junit*quant%wavenum*distance)-1.0d0)/distance
+									imp1=imp1+quant%ng1(j)*wn(j)*(exp(-BPACK_junit*quant%wavenum*distance)-1.0d0)/distance
+									imp2=imp2+quant%ng2(j)*wn(j)*(exp(-BPACK_junit*quant%wavenum*distance)-1.0d0)/distance
 								endif
 							enddo
 							imp3=imp-imp1-imp2

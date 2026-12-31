@@ -250,7 +250,8 @@ subroutine Zelem_EMSURF_T(m,n,value,quant)
 									imp1=imp1+ianl1
 									imp2=imp2+ianl2
 								else
-									ctemp=exp(-BPACK_junit*quant%wavenum*distance)/distance
+									! same triangle: the analytic term above is the whole static integral of 1/R, the other points add the remainder
+									ctemp=(exp(-BPACK_junit*quant%wavenum*distance)-1.0d0)/distance
 									imp=imp+wn(j)*ctemp
 									imp1=imp1+quant%ng1(j)*wn(j)*ctemp
 									imp2=imp2+quant%ng2(j)*wn(j)*ctemp
