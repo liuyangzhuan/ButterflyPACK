@@ -18,7 +18,7 @@
 #include "region_partition.hpp"
 #include <unordered_map>
 #include <unordered_set>
-#include <omp.h>
+#include "omp_runtime.hpp"
 
 
 namespace fmm {

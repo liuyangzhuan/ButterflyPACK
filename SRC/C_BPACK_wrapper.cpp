@@ -3102,6 +3102,15 @@ extern "C" void c_bf_route_owned_rows(int* fcomm, int* ninter, int* nr, int* nc,
     MPI_Abort(comm, 1);
   }
 }
+#else
+// Without MPI the one process computed every row and owns every intersection:
+// out is laid out as alldat already.
+extern "C" void c_bf_route_owned_rows(int* /*fcomm*/, int* ninter, int* nr, int* nc, int* /*nloc*/, int* /*local*/,
+                                      int* /*owner*/, void* out, void* alldat) {
+  int64_t total = 0;
+  for (int k = 0; k < *ninter; ++k) total += static_cast<int64_t>(nr[k]) * nc[k];
+  std::copy_n(static_cast<const C_DT*>(out), total, static_cast<C_DT*>(alldat));
+}
 #endif
 
 /* Inverse of c_bpack_input_to_internal, with the same batched layout. */

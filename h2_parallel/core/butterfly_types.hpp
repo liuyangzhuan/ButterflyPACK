@@ -43,7 +43,7 @@
 #include <array>
 #include <atomic>
 #include <mutex>
-#include <omp.h>
+#include "omp_runtime.hpp"
 #include <random>
 #include <complex>
 #include <sched.h>

@@ -234,7 +234,6 @@ void commit_device_matvec(ParallelTree<CoordType, DataType>* tree, bool verbose,
                 c.d_items = d;
                 c.h_items = items;
             } else {
-#ifdef H2_HAVE_NVCOMP
                 const size_t piece = std::max<size_t>(1, kXnrChunkBytes / sizeof(S)) * sizeof(S);
                 std::vector<const void*> srcs;
                 std::vector<void*> dsts;
@@ -262,7 +261,6 @@ void commit_device_matvec(ParallelTree<CoordType, DataType>* tree, bool verbose,
                     throw std::runtime_error("device matvec: the decompression plan of the compressed blocks failed");
                 }
                 c.have_plan = true;
-#endif
             }
         }
         check_cuda(cudaStreamSynchronize(stream), "matvec items");
@@ -575,12 +573,10 @@ void device_h2_mul(ParallelTree<CoordType, DataType>* tree, const std::vector<Da
                                                    c.max_n, L.d_lists, L.point_table, stream);
             return;
         }
-#ifdef H2_HAVE_NVCOMP
         bitcompSetStream(c.plan, stream);
         if (bitcompBatchUncompress(c.plan, c.d_srcs, c.d_dsts) != BITCOMP_SUCCESS) {
             throw std::runtime_error("device matvec: decompressing a chunk of blocks failed");
         }
-#endif
     };
     auto active = [&](int level) { return tree->levels[static_cast<size_t>(level)].is_process_active; };
     // Message buffers: in the exchange arena with GPU-aware MPI (registered

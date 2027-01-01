@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -67,7 +68,19 @@ public:
     };
 
     ColorGpuDriver(Tree* tree, KernelType* kernel, const Options& options)
-        : tree_(tree), kernel_(kernel), opt_(options) {}
+        : tree_(tree), kernel_(kernel), opt_(options) {
+        if (!factor_compression_built() && (opt_.compress_factors != 0 || tree_->partial_compress_records)) {
+            // nvCOMP is optional (bitcomp_api.hpp): without it the factors, and
+            // the F22 records of a partial factorization, are kept whole
+            opt_.compress_factors = 0;
+            tree_->partial_compress_records = false;
+            static std::atomic<bool> told{false};
+            if (color_gpu_enabled() && tree_->mpi_rank == 0 && !told.exchange(true)) {
+                std::printf("  [gpu] H2_compress_factors needs a build with nvCOMP (TPL_H2_NVCOMP_LIBRARIES, "
+                            "TPL_H2_NVCOMP_INCLUDE_DIRS): the factors are stored uncompressed\n");
+            }
+        }
+    }
 
     // The chunks pinned ahead for this factorization are waited for here, so
     // that no pinning thread is left running into the CUDA runtime's teardown
@@ -385,6 +398,7 @@ public:
     }
     bool pressure_seen_ = false;   // a level packed or chunked for room: memory is tight from here on
     void stage_solve_factors(int lvl, bool announce, MPI_Comm level_comm) {
+        if (!color_gpu_enabled()) return;   // (a GPU build also runs where there is no GPU)
         // the host arenas' next chunks pin while the level sketches (H2 host staging (c2))
         pinned_chunk_pool().pin_ahead();
         DeviceSolveStore& store = device_solve_store();

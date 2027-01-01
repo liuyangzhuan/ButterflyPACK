@@ -26,7 +26,7 @@
 #include <cstdint>
 #include <type_traits>
 
-#include <omp.h>
+#include "omp_runtime.hpp"
 
 #include "blas_declare.hpp"
 

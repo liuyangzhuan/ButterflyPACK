@@ -815,6 +815,10 @@ contains
                deallocate(submats(index_ij)%rows)
                deallocate(submats(index_ij)%cols)
             endif
+            if(allocated(submats(index_ij)%masks))then
+               call LogMemory(stats, -SIZEOF(submats(index_ij)%masks)/1024.0d3)
+               deallocate(submats(index_ij)%masks)
+            endif
 
             if(treequant(index_ij)%top <=treequant(index_ij)%tail)then
                ! Pop next frame in stack

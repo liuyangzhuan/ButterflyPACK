@@ -7,12 +7,10 @@
 
 #ifdef H2_HAVE_GPU
 
+#include "bitcomp_api.hpp"
 #include "device_heap.hpp"
 #include "device_kernels.hpp"   // IndexList, PointTable
 #include "h2_matvec_kernels.hpp"
-#ifdef H2_HAVE_NVCOMP
-#include <nvcomp/native/bitcomp.h>
-#endif
 #include <memory>
 #include <vector>
 
@@ -84,10 +82,8 @@ struct H2MatChunk {
     const void** d_srcs = nullptr;
     void** d_dsts = nullptr;
     size_t nchunks = 0;
-#ifdef H2_HAVE_NVCOMP
     bitcompHandle_t plan{};
     bool have_plan = false;
-#endif
 };
 
 struct H2MatvecLevel {
@@ -156,12 +152,10 @@ struct DeviceMatvecStore {
         DeviceHeap& heap = DeviceHeap::instance();
         for (auto& lv : levels) {
             for (char* p : lv.allocations) heap.free(p);
-#ifdef H2_HAVE_NVCOMP
             for (auto& c : lv.mat_chunks) {
                 if (c.have_plan) bitcompDestroyPlan(c.plan);
                 c.have_plan = false;
             }
-#endif
         }
         if (scratch != nullptr) heap.free(scratch);
         scratch = nullptr;

@@ -111,7 +111,7 @@
 #include <unordered_set>
 #include <vector>
 #include <mpi.h>
-#include <omp.h>
+#include "omp_runtime.hpp"
 
 #include "owner_exchange.hpp"
 #include "omp_region.hpp"

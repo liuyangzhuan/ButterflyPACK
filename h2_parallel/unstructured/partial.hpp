@@ -47,7 +47,7 @@
 #endif
 
 #include <mpi.h>
-#include <omp.h>
+#include "core/omp_runtime.hpp"
 
 #include <algorithm>
 #include <functional>

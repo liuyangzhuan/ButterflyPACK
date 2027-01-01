@@ -18,7 +18,7 @@
 #include <chrono>
 #include <algorithm>
 #include <limits>
-#include <omp.h>
+#include "omp_runtime.hpp"
 #include <complex>
 #include <cstdlib>
 #include <fstream>

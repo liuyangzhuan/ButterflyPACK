@@ -5339,7 +5339,7 @@ contains
                   level_BP = bplus%level
 
                   bplus%LL(ll)%matrices_block(bb)%level_half = BF_Switchlevel(bplus%LL(ll)%matrices_block(bb)%level_butterfly, option%pat_comp)
-                  levelm = bplus%LL(ll)%matrices_block(bb)%level_half
+                  levelm = floor_safe(dble(level_butterfly)/2d0) ! boundary_map of layer ll+1 is indexed by the groups at the middle level, whatever pat_comp is
                   groupm_start = bplus%LL(ll)%matrices_block(1)%row_group*2**levelm
                   if (bplus%LL(ll)%Nbound_loc >= 0) groupm_start = bplus%LL(ll)%groupm_start*2**levelm ! matrices_block(1) is not the first block of the layer when only local blocks are kept
                   Nboundall = 0
@@ -6037,7 +6037,7 @@ contains
                   level_BP = bplus%level
 
                   bplus%LL(ll)%matrices_block(bb)%level_half = BF_Switchlevel(bplus%LL(ll)%matrices_block(bb)%level_butterfly, option%pat_comp)
-                  levelm = bplus%LL(ll)%matrices_block(bb)%level_half
+                  levelm = floor_safe(dble(level_butterfly)/2d0) ! boundary_map of layer ll+1 is indexed by the groups at the middle level, whatever pat_comp is
                   groupm_start = bplus%LL(ll)%matrices_block(1)%row_group*2**levelm
                   Nboundall = 0
                   Ninadmissible = 0

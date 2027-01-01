@@ -12,7 +12,7 @@
 // the region, that BLAS team and any parallel loop inside use the thread pool.
 // ---------------------------------------------------------------------------
 
-#include <omp.h>
+#include "omp_runtime.hpp"
 
 #include <algorithm>
 #include <cstdint>
