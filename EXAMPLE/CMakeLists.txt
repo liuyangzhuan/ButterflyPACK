@@ -84,6 +84,13 @@ bpack_example_gpu_evaluators(cie3d)
 set_target_properties(cie3d PROPERTIES
   Fortran_MODULE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/cie3d_modules")
 install(TARGETS cie3d RUNTIME DESTINATION "${CMAKE_INSTALL_LIBDIR}/EXAMPLE")
+
+# structured plate (EFIE / MFIE / augmented EFIE) in the matrix formats, for the comparison with the Tucker LU
+set(CZEXMP EMSURF_Plate_Driver.cpp EMSURF_Module.f90 EMSURF_Plate_Module.f90 EMSURF_Plate_C_Bindings.f90)
+add_executable(cplate ${CZEXMP})
+target_link_libraries(cplate ${all_link_libs_z})
+set_target_properties(cplate PROPERTIES
+  Fortran_MODULE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/cplate_modules")
 endif()
 
 set(FZEXM4 EMSURF_Eigen_Driver.f90 EMSURF_Module.f90)
